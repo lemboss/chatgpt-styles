@@ -27,6 +27,7 @@ function restore() {
 
 const saved = restore()
 const theme = ref(initialTheme())
+const changing = ref(false)
 const sidebar = ref(false)
 const expanded = ref(true)
 const draft = ref('')
@@ -39,6 +40,7 @@ const transcript = ref(null)
 const entrance = ref([])
 let identifier = conversations.value.reduce((largest, chat) => Math.max(largest, chat.id, ...chat.messages.map(message => message.id)), 0)
 let cancel = () => {}
+let timer
 
 function persist() {
   localStorage.setItem('chat-history', JSON.stringify({
@@ -128,6 +130,9 @@ function open(id) {
 function toggle() {
   theme.value = theme.value === 'light' ? 'dark' : 'light'
   localStorage.setItem('chat-theme', theme.value)
+  changing.value = true
+  clearTimeout(timer)
+  timer = setTimeout(() => { changing.value = false }, 420)
 }
 
 function reveal() {
@@ -135,11 +140,14 @@ function reveal() {
   sidebar.value = true
 }
 
-onBeforeUnmount(settle)
+onBeforeUnmount(() => {
+  settle()
+  clearTimeout(timer)
+})
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'app-shell--collapsed': !expanded }" :data-theme="theme" data-testid="app-shell">
+  <div class="app-shell" :class="{ 'app-shell--collapsed': !expanded, 'app-shell--theme-changing': changing }" :data-theme="theme" data-testid="app-shell">
     <Transition name="scrim"><div v-if="sidebar" class="sidebar-scrim" @click="sidebar = false"></div></Transition>
     <aside class="sidebar" :class="{ 'sidebar--open': sidebar }" aria-label="Боковая панель" :aria-hidden="!expanded && !sidebar ? 'true' : undefined" :inert="!expanded && !sidebar">
       <div class="sidebar-top">

@@ -27,6 +27,7 @@ button { cursor: pointer; }
   overflow: hidden;
   background: var(--surface);
   color: var(--text);
+  transition: background-color .38s ease, color .38s ease;
 }
 
 .app-shell[data-theme="dark"] {
@@ -51,7 +52,7 @@ button { cursor: pointer; }
   background: var(--sidebar-surface);
   border-right: 1px solid var(--line);
   overflow: hidden;
-  transition: width .28s cubic-bezier(.2,.8,.2,1), flex-basis .28s cubic-bezier(.2,.8,.2,1), padding .28s cubic-bezier(.2,.8,.2,1), border-color .28s ease;
+  transition: width .28s cubic-bezier(.2,.8,.2,1), flex-basis .28s cubic-bezier(.2,.8,.2,1), padding .28s cubic-bezier(.2,.8,.2,1), border-color .38s ease, background-color .38s ease;
   z-index: 20;
 }
 .sidebar-top { width: 236px; display: flex; flex: 1; min-height: 0; flex-direction: column; transition: opacity .16s ease; }
@@ -84,30 +85,32 @@ button { cursor: pointer; }
   text-align: left;
   font-size: 14px;
   line-height: 20px;
+  transition: background-color .38s ease, color .38s ease;
 }
 
 .sidebar-action:hover { background: var(--hover); }
 .sidebar-action svg { width: 18px; height: 18px; flex: 0 0 18px; }
+.app-shell--theme-changing .theme-action svg { animation: theme-icon-in .42s cubic-bezier(.2,.8,.2,1) both; }
 .sidebar-links { margin-top: 2px; }
 .sidebar-link { color: var(--muted); cursor: default; }
 .link-symbol { width: 18px; flex: 0 0 18px; text-align: center; font-size: 18px; }
 .conversation-list { flex: 1; min-height: 0; margin-top: 22px; overflow-y: auto; }
-.history-title { margin: 0 10px 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.history-title { margin: 0 10px 8px; color: var(--muted); font-size: 12px; font-weight: 600; transition: color .38s ease; }
 .conversation-item { width: 100%; min-height: 36px; display: flex; align-items: center; padding: 7px 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text); text-align: left; font-size: 14px; }
 .conversation-item { transition: background .18s ease, color .18s ease; }
 .conversation-item:hover, .conversation-item--active { background: var(--hover); }
 .conversation-item--active { font-weight: 600; }
 .conversation-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.sidebar-bottom { width: 236px; border-top: 1px solid var(--line); padding-top: 8px; transition: opacity .16s ease; }
-.sidebar-note { margin: 8px 10px 0; color: var(--muted); font-size: 12px; }
+.sidebar-bottom { width: 236px; border-top: 1px solid var(--line); padding-top: 8px; transition: opacity .16s ease, border-color .38s ease; }
+.sidebar-note { margin: 8px 10px 0; color: var(--muted); font-size: 12px; transition: color .38s ease; }
 
 .chat-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .topbar { height: 64px; flex: 0 0 64px; display: flex; align-items: center; padding: 0 28px; }
 .topbar-title { font-size: 18px; font-weight: 600; letter-spacing: -.3px; }
-.demo-badge { margin-left: auto; padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; }
+.demo-badge { margin-left: auto; padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; transition: color .38s ease, border-color .38s ease; }
 .menu-button { display: none !important; }
 .desktop-open { margin-right: 8px; }
-.icon-button { width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 10px; background: transparent; color: var(--text); }
+.icon-button { width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 10px; background: transparent; color: var(--text); transition: color .38s ease, background-color .38s ease; }
 .icon-button:hover { background: var(--hover); }
 .icon-button svg { width: 21px; height: 21px; }
 
@@ -127,6 +130,7 @@ button { cursor: pointer; }
   border-radius: 28px;
   background: var(--composer-surface);
   box-shadow: var(--shadow);
+  transition: background-color .38s ease, border-color .38s ease, box-shadow .38s ease;
 }
 
 .composer:focus-within { border-color: color-mix(in srgb, var(--text) 20%, transparent); }
@@ -134,11 +138,11 @@ button { cursor: pointer; }
 .composer textarea { width: 100%; min-width: 0; max-height: 160px; resize: vertical; border: 0; outline: 0; padding: 7px 0; background: transparent; color: var(--text); font-size: 16px; line-height: 22px; }
 .composer textarea::placeholder { color: #999; opacity: 1; }
 .app-shell[data-theme="dark"] .composer textarea::placeholder { color: #aaa; }
-.send-button { width: 36px; height: 36px; flex: 0 0 36px; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--text); color: var(--surface); }
+.send-button { width: 36px; height: 36px; flex: 0 0 36px; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--text); color: var(--surface); transition: background-color .38s ease, color .38s ease; }
 .send-button svg { width: 20px; height: 20px; }
 .send-button:hover:not(:disabled) { transform: scale(1.05); }
 .send-button:disabled { background: var(--hover); color: var(--muted); cursor: default; }
-.composer-caption, .page-caption { color: var(--muted); font-size: 12px; text-align: center; }
+.composer-caption, .page-caption { color: var(--muted); font-size: 12px; text-align: center; transition: color .38s ease; }
 .composer-caption { margin: 12px 0 0; }
 .page-caption { position: absolute; bottom: 10px; left: 16px; right: 16px; margin: 0; }
 
@@ -148,12 +152,12 @@ button { cursor: pointer; }
 .message--user { justify-content: flex-end; }
 .message--enter.message--user { animation: user-in .28s cubic-bezier(.2,.8,.2,1) both; }
 .message--enter.message--assistant { animation: assistant-in .34s cubic-bezier(.2,.8,.2,1) .08s both; }
-.user-bubble { max-width: min(80%, 600px); padding: 10px 16px; border-radius: 22px; background: var(--bubble); overflow-wrap: anywhere; white-space: pre-wrap; }
+.user-bubble { max-width: min(80%, 600px); padding: 10px 16px; border-radius: 22px; background: var(--bubble); overflow-wrap: anywhere; white-space: pre-wrap; transition: background-color .38s ease; }
 .assistant-turn { max-width: 100%; }
 .assistant-message { max-width: 100%; padding: 8px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .choice-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
-.choice-title { flex-basis: 100%; margin: 0 0 4px; color: var(--muted); font-size: 13px; }
-.choice-option { padding: 9px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--composer-surface); color: var(--text); font-size: 13px; line-height: 18px; text-align: left; transition: background .16s ease, border-color .16s ease; }
+.choice-title { flex-basis: 100%; margin: 0 0 4px; color: var(--muted); font-size: 13px; transition: color .38s ease; }
+.choice-option { padding: 9px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--composer-surface); color: var(--text); font-size: 13px; line-height: 18px; text-align: left; transition: background-color .38s ease, border-color .38s ease, color .38s ease; }
 .choice-option:hover:not(:disabled), .choice-option:focus-visible { background: var(--hover); border-color: color-mix(in srgb, var(--text) 24%, transparent); }
 .choice-option--selected { background: var(--bubble); border-color: color-mix(in srgb, var(--text) 18%, transparent); cursor: default; }
 .answer-piece { display: inline; }
@@ -172,6 +176,7 @@ button { cursor: pointer; }
 @keyframes conversation-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes user-in { from { opacity: 0; transform: translate(14px, 8px) scale(.98); } to { opacity: 1; transform: translate(0, 0) scale(1); } }
 @keyframes assistant-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes theme-icon-in { from { opacity: 0; transform: rotate(-55deg) scale(.55); } to { opacity: 1; transform: rotate(0) scale(1); } }
 @keyframes blink { 50% { opacity: 0; } }
 @keyframes pulse { from { opacity: .3; transform: translateY(2px); } to { opacity: 1; transform: translateY(-2px); } }
 

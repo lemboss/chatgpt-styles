@@ -35,6 +35,31 @@ describe('Локальный чат', () => {
     expect(theme).toBe('dark')
   })
 
+  it('запускает анимацию при переключении темы', async () => {
+    localStorage.clear()
+    vi.useFakeTimers()
+    const view = mount(App)
+    await view.get('[data-testid="theme-toggle"]').trigger('click')
+    const changing = view.get('[data-testid="app-shell"]').classes().includes('app-shell--theme-changing')
+    vi.runAllTimers()
+    view.unmount()
+    vi.useRealTimers()
+    expect(changing).toBe(true)
+  })
+
+  it('завершает анимацию переключения темы', async () => {
+    localStorage.clear()
+    vi.useFakeTimers()
+    const view = mount(App)
+    await view.get('[data-testid="theme-toggle"]').trigger('click')
+    await vi.runAllTimersAsync()
+    await nextTick()
+    const changing = view.get('[data-testid="app-shell"]').classes().includes('app-shell--theme-changing')
+    view.unmount()
+    vi.useRealTimers()
+    expect(changing).toBe(false)
+  })
+
   it('передаёт экранному диктору цельный текст ответа', async () => {
     localStorage.clear()
     const view = mount(App)
