@@ -5,6 +5,7 @@ import App from './App.vue'
 
 describe('Локальный чат', () => {
   it('показывает отправленное сообщение', async () => {
+    localStorage.clear()
     const view = mount(App)
     await view.get('textarea').setValue('Привет')
     await view.get('form').trigger('submit')
@@ -14,6 +15,7 @@ describe('Локальный чат', () => {
   })
 
   it('очищает переписку при создании нового чата', async () => {
+    localStorage.clear()
     const view = mount(App)
     await view.get('textarea').setValue('Тест')
     await view.get('form').trigger('submit')
@@ -24,6 +26,7 @@ describe('Локальный чат', () => {
   })
 
   it('переключает светлую тему на тёмную', async () => {
+    localStorage.clear()
     localStorage.setItem('chat-theme', 'light')
     const view = mount(App)
     await view.get('[data-testid="theme-toggle"]').trigger('click')
@@ -33,6 +36,7 @@ describe('Локальный чат', () => {
   })
 
   it('передаёт экранному диктору цельный текст ответа', async () => {
+    localStorage.clear()
     const view = mount(App)
     await view.get('textarea').setValue('Вопрос')
     await view.get('form').trigger('submit')
@@ -42,6 +46,7 @@ describe('Локальный чат', () => {
   })
 
   it('показывает варианты продолжения после ответа', async () => {
+    localStorage.clear()
     vi.useFakeTimers()
     const view = mount(App)
     await view.get('textarea').setValue('Вопрос')
@@ -55,6 +60,7 @@ describe('Локальный чат', () => {
   })
 
   it('отправляет выбранный вариант как новое сообщение', async () => {
+    localStorage.clear()
     vi.useFakeTimers()
     const view = mount(App)
     await view.get('textarea').setValue('Вопрос')
@@ -69,6 +75,7 @@ describe('Локальный чат', () => {
   })
 
   it('отмечает выбранный вариант', async () => {
+    localStorage.clear()
     vi.useFakeTimers()
     const view = mount(App)
     await view.get('textarea').setValue('Вопрос')
@@ -80,5 +87,100 @@ describe('Локальный чат', () => {
     view.unmount()
     vi.useRealTimers()
     expect(label).toBe('Расскажи подробнее')
+  })
+
+  it('добавляет названный диалог в левую панель', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('textarea').setValue('  План   запуска  ')
+    await view.get('form').trigger('submit')
+    const item = view.get('[data-testid="conversation-item"]')
+    const state = [item.text(), item.attributes('aria-current')]
+    view.unmount()
+    expect(state).toEqual(['План запуска', 'page'])
+  })
+
+  it('хранит прежний диалог после создания нового', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('textarea').setValue('Первый')
+    await view.get('form').trigger('submit')
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    await view.get('textarea').setValue('Второй')
+    await view.get('form').trigger('submit')
+    const titles = view.findAll('[data-testid="conversation-item"]').map(item => item.text())
+    view.unmount()
+    expect(titles).toEqual(['Второй', 'Первый'])
+  })
+
+  it('открывает сохранённый диалог из левой панели', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('textarea').setValue('Первый')
+    await view.get('form').trigger('submit')
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    await view.get('textarea').setValue('Второй')
+    await view.get('form').trigger('submit')
+    await view.findAll('[data-testid="conversation-item"]').at(1).trigger('click')
+    const message = view.get('[data-testid="user-message"]').text()
+    view.unmount()
+    expect(message).toBe('Первый')
+  })
+
+  it('восстанавливает диалог после повторного открытия страницы', async () => {
+    localStorage.clear()
+    const first = mount(App)
+    await first.get('textarea').setValue('Сохранённый вопрос')
+    await first.get('form').trigger('submit')
+    first.unmount()
+    const second = mount(App)
+    const message = second.get('[data-testid="user-message"]').text()
+    second.unmount()
+    expect(message).toBe('Сохранённый вопрос')
+  })
+
+  it('сворачивает боковую панель', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('[data-testid="sidebar-collapse"]').trigger('click')
+    const collapsed = view.get('[data-testid="app-shell"]').classes().includes('app-shell--collapsed')
+    view.unmount()
+    expect(collapsed).toBe(true)
+  })
+
+  it('открывает боковую панель после сворачивания', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('[data-testid="sidebar-collapse"]').trigger('click')
+    await view.get('[data-testid="sidebar-expand"]').trigger('click')
+    const collapsed = view.get('[data-testid="app-shell"]').classes().includes('app-shell--collapsed')
+    view.unmount()
+    expect(collapsed).toBe(false)
+  })
+
+  it('пересоздаёт область переписки при открытии другого диалога', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('textarea').setValue('Первый')
+    await view.get('form').trigger('submit')
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    await view.get('textarea').setValue('Второй')
+    await view.get('form').trigger('submit')
+    await view.findAll('[data-testid="conversation-item"]').at(1).trigger('click')
+    const previous = view.get('[role="log"]').element
+    await view.findAll('[data-testid="conversation-item"]').at(0).trigger('click')
+    const opened = view.get('[role="log"]').element
+    view.unmount()
+    expect(opened).not.toBe(previous)
+  })
+
+  it('помечает новые сообщения для анимации', async () => {
+    localStorage.clear()
+    const view = mount(App)
+    await view.get('textarea').setValue('Проверка')
+    await view.get('form').trigger('submit')
+    const count = view.findAll('.message--enter').length
+    view.unmount()
+    expect(count).toBe(2)
   })
 })

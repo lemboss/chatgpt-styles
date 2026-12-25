@@ -1,6 +1,6 @@
 <script setup>
-import { nextTick, onBeforeUnmount, ref } from 'vue'
-import { animate, effect, reply } from './chat.js'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { animate, effect, reply, title } from './chat.js'
 
 const choices = Object.freeze(['Расскажи подробнее', 'Приведи пример', 'Другой вариант'])
 
@@ -10,15 +10,52 @@ function initialTheme() {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
+function restore() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('chat-history') || '{"chats":[],"active":0}')
+    return {
+      chats: saved.chats.map(chat => ({
+        ...chat,
+        messages: chat.messages.map(message => message.role === 'assistant' ? { ...message, pieces: [message.text] } : message),
+      })),
+      active: saved.active,
+    }
+  } catch {
+    return { chats: [], active: 0 }
+  }
+}
+
+const saved = restore()
 const theme = ref(initialTheme())
 const sidebar = ref(false)
+const expanded = ref(true)
 const draft = ref('')
-const messages = ref([])
+const conversations = ref(saved.chats)
+const current = ref(saved.active)
+const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
+const messages = computed(() => selected.value?.messages ?? [])
 const busy = ref(false)
 const transcript = ref(null)
-let sequence = 0
-let identifier = 0
+const entrance = ref([])
+let identifier = conversations.value.reduce((largest, chat) => Math.max(largest, chat.id, ...chat.messages.map(message => message.id)), 0)
 let cancel = () => {}
+
+function persist() {
+  localStorage.setItem('chat-history', JSON.stringify({
+    active: current.value,
+    chats: conversations.value.map(chat => ({
+      id: chat.id,
+      title: chat.title,
+      sequence: chat.sequence,
+      messages: chat.messages.map(message => ({
+        id: message.id,
+        role: message.role,
+        text: message.text,
+        ...(message.role === 'assistant' ? { mode: message.mode, selected: message.selected } : {}),
+      })),
+    })),
+  }))
+}
 
 function scroll() {
   nextTick(() => {
@@ -29,16 +66,25 @@ function scroll() {
 function send() {
   const content = draft.value.trim()
   if (!content || busy.value) return
-  messages.value.push({ id: ++identifier, role: 'user', text: content })
-  const answer = { id: ++identifier, role: 'assistant', text: reply(sequence++), pieces: [], mode: effect(), selected: '' }
-  messages.value.push(answer)
+  if (!selected.value) {
+    const id = ++identifier
+    conversations.value.unshift({ id, title: title(content), sequence: 0, messages: [] })
+    current.value = id
+  }
+  const chat = selected.value
+  chat.messages.push({ id: ++identifier, role: 'user', text: content })
+  chat.messages.push({ id: ++identifier, role: 'assistant', text: reply(chat.sequence++), pieces: [], mode: effect(), selected: '' })
+  const answer = chat.messages.at(-1)
+  entrance.value = [chat.messages.at(-2).id, answer.id]
   draft.value = ''
   busy.value = true
+  persist()
   cancel = animate(answer.text, answer.mode, piece => {
     answer.pieces.push(piece)
     scroll()
   }, () => {
     busy.value = false
+    persist()
     scroll()
   })
   scroll()
@@ -46,17 +92,37 @@ function send() {
 
 function choose(message, option) {
   message.selected = option
+  persist()
   draft.value = option
   send()
 }
 
-function fresh() {
+function settle() {
   cancel()
-  messages.value = []
-  draft.value = ''
+  if (!busy.value) return
+  const answer = messages.value.at(-1)
+  if (answer?.role === 'assistant') answer.pieces = [answer.text]
   busy.value = false
-  sequence = 0
+  persist()
+}
+
+function fresh() {
+  settle()
+  current.value = 0
+  entrance.value = []
+  draft.value = ''
   sidebar.value = false
+  persist()
+}
+
+function open(id) {
+  settle()
+  current.value = id
+  entrance.value = []
+  draft.value = ''
+  sidebar.value = false
+  persist()
+  scroll()
 }
 
 function toggle() {
@@ -64,16 +130,24 @@ function toggle() {
   localStorage.setItem('chat-theme', theme.value)
 }
 
-onBeforeUnmount(cancel)
+function reveal() {
+  expanded.value = true
+  sidebar.value = true
+}
+
+onBeforeUnmount(settle)
 </script>
 
 <template>
-  <div class="app-shell" :data-theme="theme" data-testid="app-shell">
-    <div v-if="sidebar" class="sidebar-scrim" @click="sidebar = false"></div>
-    <aside class="sidebar" :class="{ 'sidebar--open': sidebar }" aria-label="Боковая панель">
+  <div class="app-shell" :class="{ 'app-shell--collapsed': !expanded }" :data-theme="theme" data-testid="app-shell">
+    <Transition name="scrim"><div v-if="sidebar" class="sidebar-scrim" @click="sidebar = false"></div></Transition>
+    <aside class="sidebar" :class="{ 'sidebar--open': sidebar }" aria-label="Боковая панель" :aria-hidden="!expanded && !sidebar ? 'true' : undefined" :inert="!expanded && !sidebar">
       <div class="sidebar-top">
         <div class="brand-row">
           <span class="brand">ChatGPT</span>
+          <button class="icon-button sidebar-collapse" type="button" data-testid="sidebar-collapse" aria-label="Скрыть боковую панель" @click="expanded = false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></svg>
+          </button>
           <button class="icon-button sidebar-close" type="button" aria-label="Закрыть боковую панель" @click="sidebar = false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19" /></svg>
           </button>
@@ -87,6 +161,12 @@ onBeforeUnmount(cancel)
           <div class="sidebar-link"><span class="link-symbol">◉</span><span>Плагины</span></div>
           <div class="sidebar-link"><span class="link-symbol">✧</span><span>Глубокое исследование</span></div>
         </div>
+        <nav v-if="conversations.length" class="conversation-list" aria-label="История чатов">
+          <p class="history-title">Ваши чаты</p>
+          <button v-for="chat in conversations" :key="chat.id" class="conversation-item" :class="{ 'conversation-item--active': current === chat.id }" type="button" data-testid="conversation-item" :aria-current="current === chat.id ? 'page' : undefined" :title="chat.title" @click="open(chat.id)">
+            <span class="conversation-name">{{ chat.title }}</span>
+          </button>
+        </nav>
       </div>
       <div class="sidebar-bottom">
         <button class="sidebar-action theme-action" type="button" data-testid="theme-toggle" :aria-label="theme === 'light' ? 'Включить тёмную тему' : 'Включить светлую тему'" @click="toggle">
@@ -100,8 +180,11 @@ onBeforeUnmount(cancel)
 
     <main class="chat-main">
       <header class="topbar">
-        <button class="icon-button menu-button" type="button" aria-label="Открыть боковую панель" @click="sidebar = true">
+        <button class="icon-button menu-button" type="button" aria-label="Открыть боковую панель" @click="reveal">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+        </button>
+        <button v-if="!expanded" class="icon-button desktop-open" type="button" data-testid="sidebar-expand" aria-label="Показать боковую панель" @click="expanded = true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></svg>
         </button>
         <span class="topbar-title">ChatGPT</span>
         <span class="demo-badge">Демо</span>
@@ -111,9 +194,9 @@ onBeforeUnmount(cancel)
         <div v-if="messages.length === 0" class="welcome">
           <h1>С чего начнем?</h1>
         </div>
-        <div v-else ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
+        <div v-else :key="current" ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
           <div class="message-column">
-            <article v-for="message in messages" :key="message.id" class="message" :class="`message--${message.role}`" :data-testid="`${message.role}-message`">
+            <article v-for="message in messages" :key="message.id" class="message" :class="[`message--${message.role}`, { 'message--enter': entrance.includes(message.id) }]" :data-testid="`${message.role}-message`">
               <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}</div>
               <div v-else class="assistant-turn">
                 <div class="assistant-message" :class="`assistant-message--${message.mode}`" role="status" :aria-label="message.text">
