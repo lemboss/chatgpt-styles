@@ -171,38 +171,31 @@ def start(state, stage, events, turn):
     return state["pending"]
 
 
-def decide(source, proposal, turn):
-    state = deepcopy(source)
-    if not state["target"]:
-        state["title"] = "Новая витрина"
-    if str(proposal.get("uncertainty", "")).strip():
-        state["question"] = "Уточните неоднозначные сведения в сообщении"
-        state["activity"] = "Уточняю сведения об источниках"
-        state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-        return {"state": state, "code": "AMBIGUOUS", "events": [{"type": "question", "data": {"text": state["question"], "turn": turn}}], "action": None}
-    facts = proposal.get("facts", [])
+def conflict(facts):
     keys = {}
     for fact in facts:
         key = (fact.get("kind"), fact.get("table"), fact.get("name"))
         value = (fact.get("operation", "upsert"), fact.get("value", ""))
         if key in keys and keys[key] != value:
-            return rejection(source, "CONFLICTING_FACTS")
+            return True
         keys[key] = value
+    return False
+
+
+def intent_error(state, proposal):
     intent = proposal.get("intent", "")
     if intent not in ("", "confirm_sources", "continue_profile", "accept_algorithm", "revise_algorithm"):
-        return rejection(source, "INTENT_INVALID")
+        return "INTENT_INVALID"
     if intent == "continue_profile" and (not state["profile"] or proposal.get("artifact_id") != state["profile"]["id"]):
-        return rejection(source, "PROFILE_NOT_CURRENT")
+        return "PROFILE_NOT_CURRENT"
     if intent in ("accept_algorithm", "revise_algorithm") and (not state["prototype"] or proposal.get("artifact_id") != state["prototype"]["id"]):
-        return rejection(source, "PROTOTYPE_NOT_CURRENT")
+        return "PROTOTYPE_NOT_CURRENT"
     if intent == "revise_algorithm" and not str(proposal.get("revision", "")).strip():
-        return rejection(source, "REVISION_EMPTY")
-    try:
-        for fact in facts:
-            change(state, fact)
-    except ValueError as error:
-        return rejection(source, str(error))
-    events = []
+        return "REVISION_EMPTY"
+    return ""
+
+
+def describe(state, proposal, events):
     description = str(proposal.get("description", "")).strip()
     if description and description != state["task"]:
         state["task"] = description
@@ -211,23 +204,34 @@ def decide(source, proposal, turn):
         if state["pending"] and state["pending"]["stage"] != "profiling":
             state["pending"] = None
         events.append({"type": "stale", "data": {"from": "prototype"}})
+
+
+def invalidate(state, source, events):
     if state["tables"] != source["tables"]:
         state["confirmed"] = False
         state["profile"] = state["prototype"] = state["physical"] = state["result"] = None
         state["profile_accepted"] = state["algorithm_accepted"] = False
         state["pending"] = None
         events.append({"type": "stale", "data": {"from": "profiling"}})
-    target = str(proposal.get("target", "")).strip()
+
+
+def deepen(state, proposal, events):
     depth = proposal.get("depth")
-    if depth is not None:
-        if type(depth) is not int or depth < 1:
-            return rejection(source, "DEPTH_INVALID")
-        if depth != state["depth"]:
-            state["depth"] = depth
-            state["profile"] = state["prototype"] = state["physical"] = state["result"] = None
-            state["profile_accepted"] = state["algorithm_accepted"] = False
-            state["pending"] = None
-            events.append({"type": "stale", "data": {"from": "profiling"}})
+    if depth is None:
+        return ""
+    if type(depth) is not int or depth < 1:
+        return "DEPTH_INVALID"
+    if depth != state["depth"]:
+        state["depth"] = depth
+        state["profile"] = state["prototype"] = state["physical"] = state["result"] = None
+        state["profile_accepted"] = state["algorithm_accepted"] = False
+        state["pending"] = None
+        events.append({"type": "stale", "data": {"from": "profiling"}})
+    return ""
+
+
+def rename(state, proposal, events):
+    target = str(proposal.get("target", "")).strip()
     if target and target != state["target"]:
         state["target"] = target
         state["title"] = target
@@ -235,9 +239,13 @@ def decide(source, proposal, turn):
         if state["pending"] and state["pending"]["stage"] == "assembly":
             state["pending"] = None
         events.append({"type": "stale", "data": {"from": "assembly"}})
+
+
+def accept(state, proposal, events):
+    intent = proposal.get("intent", "")
     if intent == "confirm_sources":
         if missing(state):
-            return rejection(source, "SOURCES_INCOMPLETE")
+            return "SOURCES_INCOMPLETE"
         state["confirmed"] = True
     if intent == "continue_profile":
         state["profile_accepted"] = True
@@ -249,41 +257,82 @@ def decide(source, proposal, turn):
         state["prototype"] = state["physical"] = state["result"] = None
         state["algorithm_accepted"] = False
         events.append({"type": "algorithm_revised", "data": {"previous": proposal["artifact_id"]}})
+    return ""
+
+
+def ask(state, question, phase, events, turn):
+    state["phase"] = phase
+    state["question"] = question
+    state["activity"] = activity(question, phase)
+    events.append({"type": "question", "data": {"text": question, "turn": turn}})
+    state["progress"].append({"turn": turn, "stage": phase, "text": state["activity"]})
+    return {"state": state, "code": "WAITING_USER", "events": events, "action": None}
+
+
+def job(state, stage, events, turn):
+    return {"state": state, "code": "JOB_STARTED", "events": events, "action": start(state, stage, events, turn)}
+
+
+def build(state, events, turn):
+    if not state["physical"]:
+        return job(state, "physical", events, turn)
+    if not state["target"]:
+        return ask(state, "Укажите имя целевой таблицы", "assembly", events, turn)
+    if not state["result"]:
+        return job(state, "assembly", events, turn)
+    state["phase"] = "complete"
+    state["activity"] = "Показываю готовую витрину"
+    return {"state": state, "code": "COMPLETE", "events": events, "action": None}
+
+
+def proceed(state, events, turn):
     if state["pending"]:
         return {"state": state, "code": "WAITING_JOB", "events": events, "action": None}
     question = missing(state)
-    if question:
-        state["phase"] = "sources"
-    elif not state["confirmed"]:
-        state["phase"] = "sources"
-        question = "Проверьте и подтвердите сведения об источниках"
-    elif not state["profile"]:
-        return {"state": state, "code": "JOB_STARTED", "events": events, "action": start(state, "profiling", events, turn)}
-    elif not state["profile_accepted"]:
-        state["phase"] = "profiling"
-        question = "Отчёт профилирования готов. Продолжить или исправить источники?"
-    elif not state["prototype"]:
-        return {"state": state, "code": "JOB_STARTED", "events": events, "action": start(state, "prototype", events, turn)}
-    elif not state["algorithm_accepted"]:
-        state["phase"] = "prototype"
-        question = "Алгоритм готов. Принять его или предложить правку?"
-    elif not state["physical"]:
-        return {"state": state, "code": "JOB_STARTED", "events": events, "action": start(state, "physical", events, turn)}
-    elif not state["target"]:
-        state["phase"] = "assembly"
-        question = "Укажите имя целевой таблицы"
-    elif not state["result"]:
-        return {"state": state, "code": "JOB_STARTED", "events": events, "action": start(state, "assembly", events, turn)}
-    else:
-        state["phase"] = "complete"
-    if question:
-        state["question"] = question
-        state["activity"] = activity(question, state["phase"])
-        events.append({"type": "question", "data": {"text": question, "turn": turn}})
+    if question or not state["confirmed"]:
+        return ask(state, question or "Проверьте и подтвердите сведения об источниках", "sources", events, turn)
+    if not state["profile"]:
+        return job(state, "profiling", events, turn)
+    if not state["profile_accepted"]:
+        return ask(state, "Отчёт профилирования готов. Продолжить или исправить источники?", "profiling", events, turn)
+    if not state["prototype"]:
+        return job(state, "prototype", events, turn)
+    if not state["algorithm_accepted"]:
+        return ask(state, "Алгоритм готов. Принять его или предложить правку?", "prototype", events, turn)
+    return build(state, events, turn)
+
+
+def decide(source, proposal, turn):
+    state = deepcopy(source)
+    if not state["target"]:
+        state["title"] = "Новая витрина"
+    if str(proposal.get("uncertainty", "")).strip():
+        state["question"] = "Уточните неоднозначные сведения в сообщении"
+        state["activity"] = "Уточняю сведения об источниках"
         state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-    elif state["phase"] == "complete":
-        state["activity"] = "Показываю готовую витрину"
-    return {"state": state, "code": "WAITING_USER" if question else "COMPLETE", "events": events, "action": None}
+        return {"state": state, "code": "AMBIGUOUS", "events": [{"type": "question", "data": {"text": state["question"], "turn": turn}}], "action": None}
+    facts = proposal.get("facts", [])
+    if conflict(facts):
+        return rejection(source, "CONFLICTING_FACTS")
+    error = intent_error(state, proposal)
+    if error:
+        return rejection(source, error)
+    try:
+        for fact in facts:
+            change(state, fact)
+    except ValueError as error:
+        return rejection(source, str(error))
+    events = []
+    describe(state, proposal, events)
+    invalidate(state, source, events)
+    error = deepen(state, proposal, events)
+    if error:
+        return rejection(source, error)
+    rename(state, proposal, events)
+    error = accept(state, proposal, events)
+    if error:
+        return rejection(source, error)
+    return proceed(state, events, turn)
 
 
 def complete(source, action, result):

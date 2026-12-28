@@ -16,47 +16,66 @@ from workflow.demo_rules import activity, complete, decide, empty, gaps, positio
 from workflow.demo_storage import Conflict
 
 
+SOURCE_ANSWERS = {
+    "Назовите хотя бы одну исходную таблицу": ". Описание задачи сохранено. Название витрины вы сможете выбрать позже; сейчас укажите точное имя таблицы, из которой нужно брать данные",
+    "Укажите ключ таблицы ": ". Поля таблицы сохранены, но ключ среди них не указан. Выберите предложенное поле или напишите сами, какое поле либо сочетание полей образует ключ",
+    "Укажите название подписки таблицы ": ". Для профилирования требуется точное название подписки. Выберите предложенный вариант, если он верен, или напишите своё название",
+    "Укажите партицию таблицы ": ". Если партиционирования нет, ответьте «нет»",
+    "Укажите атрибуты и их типы для таблицы ": ". Перечислите поля с типами или вставьте описание таблицы в формате JSON",
+    "Укажите схему таблицы ": ". Используйте точное название схемы из источника данных",
+}
+OTHER_ANSWERS = {
+    "Проверьте и подтвердите сведения об источниках": ". Проверьте собранные таблицы, поля, ключи и подписки, затем подтвердите их для запуска профилирования",
+    "Отчёт профилирования готов. Продолжить или исправить источники?": " Просмотрите отчёт и выберите «Продолжить», если сведения об источниках верны. При необходимости исправьте их в диалоге",
+    "Алгоритм готов. Принять его или предложить правку?": " Просмотрите алгоритм ниже. Вы можете принять его или описать, что нужно изменить",
+    "Укажите имя целевой таблицы": ". Здесь можно выбрать любое подходящее название витрины; ранее заданное описание задачи его не ограничивает",
+}
+
+
 def grounded(proposal, text, state):
     proposal = deepcopy(proposal)
     prompt = state["question"]
     explicit = bool(re.search(r"\b(таблиц\w*|источник\w*|table|tables|source\w*)\b", text, re.IGNORECASE)) or prompt == "Назовите хотя бы одну исходную таблицу"
     literal = structured(text) is not None
-    mentioned = lambda value: bool(value and re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text, re.IGNORECASE))
     names = set(state["tables"])
-    names.update(fact["table"] for fact in proposal.get("facts", []) if explicit and mentioned(fact["table"]))
-    proposal["facts"] = [fact for fact in proposal.get("facts", []) if fact["table"] in names and (literal or (fact["kind"] == "table" and explicit and mentioned(fact["table"])) or (fact["kind"] in ("schema", "subscription", "partition") and mentioned(fact["value"])) or (fact["kind"] in ("attribute", "key", "relation") and mentioned(fact["name"])))]
-    if not state["task"] and proposal.get("description"):
-        proposal["description"] = "" if text.strip().casefold() in ("еще раз", "ещё раз", "повтори", "retry") or literal else text.strip()
-    if state["task"] and not re.search(r"\b(измени|поменяй|исправь|обнови)\b.{0,40}\b(описани\w*|задач\w*|витрин\w*)\b", text, re.IGNORECASE):
-        proposal["description"] = ""
+    names.update(fact["table"] for fact in proposal.get("facts", []) if explicit and mentioned(text, fact["table"]))
+    proposal["facts"] = [fact for fact in proposal.get("facts", []) if allowed(fact, text, names, explicit, literal)]
+    proposal["description"] = description(proposal, text, state, literal)
     return proposal
+
+
+def description(proposal, text, state, literal):
+    if not state["task"] and proposal.get("description"):
+        return "" if text.strip().casefold() in ("еще раз", "ещё раз", "повтори", "retry") or literal else text.strip()
+    if state["task"] and not re.search(r"\b(измени|поменяй|исправь|обнови)\b.{0,40}\b(описани\w*|задач\w*|витрин\w*)\b", text, re.IGNORECASE):
+        return ""
+    return proposal.get("description", "")
+
+
+def mentioned(text, value):
+    return bool(value and re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text, re.IGNORECASE))
+
+
+def allowed(fact, text, names, explicit, literal):
+    if fact["table"] not in names:
+        return False
+    if literal:
+        return True
+    if fact["kind"] == "table":
+        return explicit and mentioned(text, fact["table"])
+    if fact["kind"] in ("schema", "subscription", "partition"):
+        return mentioned(text, fact["value"])
+    return fact["kind"] in ("attribute", "key", "relation") and mentioned(text, fact["name"])
 
 
 def answer(state):
     question = state.get("question", "")
     remaining = gaps(state)
     extra = ". Также нужны: " + "; ".join(item.removeprefix("Укажите ").removeprefix("Назовите ") for item in remaining[1:]) if remaining and remaining[0] == question and len(remaining) > 1 else ""
-    if question == "Назовите хотя бы одну исходную таблицу":
-        return question + ". Описание задачи сохранено. Название витрины вы сможете выбрать позже; сейчас укажите точное имя таблицы, из которой нужно брать данные" + extra
-    if question.startswith("Укажите ключ таблицы "):
-        return question + ". Поля таблицы сохранены, но ключ среди них не указан. Выберите предложенное поле или напишите сами, какое поле либо сочетание полей образует ключ" + extra
-    if question.startswith("Укажите название подписки таблицы "):
-        return question + ". Для профилирования требуется точное название подписки. Выберите предложенный вариант, если он верен, или напишите своё название" + extra
-    if question.startswith("Укажите партицию таблицы "):
-        return question + ". Если партиционирования нет, ответьте «нет»" + extra
-    if question.startswith("Укажите атрибуты и их типы для таблицы "):
-        return question + ". Перечислите поля с типами или вставьте описание таблицы в формате JSON" + extra
-    if question.startswith("Укажите схему таблицы "):
-        return question + ". Используйте точное название схемы из источника данных" + extra
-    if question == "Проверьте и подтвердите сведения об источниках":
-        return question + ". Проверьте собранные таблицы, поля, ключи и подписки, затем подтвердите их для запуска профилирования"
-    if question == "Отчёт профилирования готов. Продолжить или исправить источники?":
-        return question + " Просмотрите отчёт и выберите «Продолжить», если сведения об источниках верны. При необходимости исправьте их в диалоге"
-    if question == "Алгоритм готов. Принять его или предложить правку?":
-        return question + " Просмотрите алгоритм ниже. Вы можете принять его или описать, что нужно изменить"
-    if question == "Укажите имя целевой таблицы":
-        return question + ". Здесь можно выбрать любое подходящее название витрины; ранее заданное описание задачи его не ограничивает"
-    return question or "Данные сохранены. Выполняется следующий этап"
+    for prefix, suffix in SOURCE_ANSWERS.items():
+        if question.startswith(prefix):
+            return question + suffix + extra
+    return question + OTHER_ANSWERS.get(question, "") or "Данные сохранены. Выполняется следующий этап"
 
 
 def command_text(proposal):
