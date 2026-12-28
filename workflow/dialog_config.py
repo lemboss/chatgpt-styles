@@ -1,0 +1,16 @@
+"""Выбирает диалоговую модель по пути к классу в конфигурации."""
+
+from importlib import import_module
+
+import yaml
+
+
+def dialog(path):
+    try:
+        name = yaml.safe_load(path.read_text(encoding="utf-8"))["dialog_class"]
+        module, separator, symbol = name.rpartition(".")
+        if not separator or not module or not symbol:
+            raise ValueError("Dialog class path is incomplete")
+        return getattr(import_module(module), symbol)()
+    except (AttributeError, ImportError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+        raise ValueError(f"Cannot load dialog class from {path}: {error}") from error

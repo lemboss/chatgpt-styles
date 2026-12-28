@@ -1,62 +1,57 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
-import { animate, effect, reply, title } from './chat.js'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
-const choices = Object.freeze(['Расскажи подробнее', 'Приведи пример', 'Другой вариант'])
-
-function initialTheme() {
-  const saved = localStorage.getItem('chat-theme')
-  if (saved === 'light' || saved === 'dark') return saved
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-}
-
-function restore() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('chat-history') || '{"chats":[],"active":0}')
-    return {
-      chats: saved.chats.map(chat => ({
-        ...chat,
-        messages: chat.messages.map(message => message.role === 'assistant' ? { ...message, pieces: [message.text] } : message),
-      })),
-      active: saved.active,
-    }
-  } catch {
-    return { chats: [], active: 0 }
-  }
-}
-
-const saved = restore()
-const theme = ref(initialTheme())
-const changing = ref(false)
-const sidebar = ref(false)
-const expanded = ref(true)
+const theme = ref(localStorage.getItem('chat-theme') || 'light')
+const conversations = ref([])
+const current = ref('')
+const state = ref(null)
+const version = ref(0)
 const draft = ref('')
-const conversations = ref(saved.chats)
-const current = ref(saved.active)
-const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
-const messages = computed(() => selected.value?.messages ?? [])
-const busy = ref(false)
+const revision = ref('')
+const target = ref('')
+const key = ref('')
+const subscription = ref('')
+const error = ref('')
+const sending = ref(false)
+const waiting = ref('')
+const waitingVersion = ref(0)
+const progressOpen = ref({})
+const sourcesOpen = ref({})
+const sidebarOpen = ref(false)
+const expanded = ref(true)
 const transcript = ref(null)
-const entrance = ref([])
-let identifier = conversations.value.reduce((largest, chat) => Math.max(largest, chat.id, ...chat.messages.map(message => message.id)), 0)
-let cancel = () => {}
-let timer
+const messages = computed(() => state.value?.messages ?? [])
+const progress = computed(() => (state.value?.progress ?? []).filter(item => item.turn))
+const activity = computed(() => {
+  if (state.value?.activity) return state.value.activity
+  if (state.value?.phase === 'sources' && state.value?.question?.startsWith('Укажите ')) return `Уточняю ${state.value.question.slice(8).split(' или явно')[0]}`
+  return ({ sources: 'Проверяю сведения об источниках', profiling: 'Профилирую источники', prototype: 'Создаю алгоритм витрины', physical: 'Формирую физическую модель', assembly: 'Собираю витрину', complete: 'Показываю готовую витрину' })[state.value?.phase] || 'Работаю над витриной'
+})
+const hasContent = computed(() => messages.value.length > 0 || progress.value.length > 0 || Boolean(Object.keys(state.value?.tables ?? {}).length))
+const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
+const locked = computed(() => sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(state.value?.pending))
+const keyTable = computed(() => state.value?.question?.match(/^Укажите ключ таблицы (.+)$/)?.[1] || '')
+const subscriptionTable = computed(() => state.value?.question?.match(/^Укажите название подписки таблицы (.+)$/)?.[1] || '')
+const keyOptions = computed(() => Object.keys(state.value?.tables?.[keyTable.value]?.attributes ?? {}).sort((left, right) => {
+  const rank = name => /^id$/i.test(name) ? 0 : /(?:^|_)id$|Id$|Key$|^key$/i.test(name) ? 1 : 2
+  return rank(left) - rank(right)
+}).slice(0, 4))
+const subscriptionOptions = computed(() => subscriptionTable.value ? [subscriptionTable.value, `${subscriptionTable.value}_feed`] : [])
+let stream
 
-function persist() {
-  localStorage.setItem('chat-history', JSON.stringify({
-    active: current.value,
-    chats: conversations.value.map(chat => ({
-      id: chat.id,
-      title: chat.title,
-      sequence: chat.sequence,
-      messages: chat.messages.map(message => ({
-        id: message.id,
-        role: message.role,
-        text: message.text,
-        ...(message.role === 'assistant' ? { mode: message.mode, selected: message.selected } : {}),
-      })),
-    })),
-  }))
+function actions(message) {
+  return progress.value.filter(item => item.turn === message.id)
+}
+
+function action(message) {
+  return message.status === 'pending' || state.value?.pending?.turn === message.id ? activity.value : actions(message).at(-1)?.text || activity.value
+}
+
+function sources(message) {
+  if (message.role !== 'assistant') return null
+  if (message.sources) return message.sources
+  if (message.id === messages.value.at(-1)?.id && state.value?.question === 'Проверьте и подтвердите сведения об источниках') return state.value.tables
+  return null
 }
 
 function scroll() {
@@ -65,174 +60,237 @@ function scroll() {
   })
 }
 
-function send() {
-  const content = draft.value.trim()
-  if (!content || busy.value) return
-  if (!selected.value) {
-    const id = ++identifier
-    conversations.value.unshift({ id, title: title(content), sequence: 0, messages: [] })
-    current.value = id
+function update(event) {
+  if (event.type !== 'snapshot' && event.type !== 'state') return
+  if (event.version < version.value) return
+  version.value = event.version
+  state.value = event.data.state
+  if (waiting.value && messages.value.some(message => message.id === waiting.value && ['done', 'error'].includes(message.status))) waiting.value = ''
+  if (waitingVersion.value && version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
+  const item = selected.value
+  if (item && state.value) {
+    item.title = state.value.title || item.title
+    item.phase = state.value.phase
   }
-  const chat = selected.value
-  chat.messages.push({ id: ++identifier, role: 'user', text: content })
-  chat.messages.push({ id: ++identifier, role: 'assistant', text: reply(chat.sequence++), pieces: [], mode: effect(), selected: '' })
-  const answer = chat.messages.at(-1)
-  entrance.value = [chat.messages.at(-2).id, answer.id]
-  draft.value = ''
-  busy.value = true
-  persist()
-  cancel = animate(answer.text, answer.mode, piece => {
-    answer.pieces.push(piece)
-    scroll()
-  }, () => {
-    busy.value = false
-    persist()
-    scroll()
-  })
   scroll()
-}
-
-function choose(message, option) {
-  message.selected = option
-  persist()
-  draft.value = option
-  send()
-}
-
-function settle() {
-  cancel()
-  if (!busy.value) return
-  const answer = messages.value.at(-1)
-  if (answer?.role === 'assistant') answer.pieces = [answer.text]
-  busy.value = false
-  persist()
-}
-
-function fresh() {
-  settle()
-  current.value = 0
-  entrance.value = []
-  draft.value = ''
-  sidebar.value = false
-  persist()
 }
 
 function open(id) {
-  settle()
+  stream?.close()
   current.value = id
-  entrance.value = []
-  draft.value = ''
-  sidebar.value = false
-  persist()
-  scroll()
+  localStorage.setItem('mart-active', id)
+  state.value = null
+  version.value = 0
+  progressOpen.value = {}
+  sourcesOpen.value = {}
+  sidebarOpen.value = false
+  waiting.value = ''
+  waitingVersion.value = 0
+  error.value = ''
+  key.value = ''
+  subscription.value = ''
+  if (!id) return
+  stream = new EventSource(`/api/drafts/${id}/events`)
+  stream.onmessage = message => {
+    try { update(JSON.parse(message.data)) } catch { error.value = 'Не удалось прочитать событие сервера' }
+  }
+  stream.onerror = () => { error.value = 'Соединение прервано. Восстанавливаем его' }
+  stream.onopen = () => { error.value = '' }
 }
 
-function toggle() {
+async function request(path, body) {
+  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  if (!response.ok) {
+    if (response.status === 409) open(current.value)
+    throw new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : 'Не удалось сохранить действие')
+  }
+  return response.json()
+}
+
+async function send() {
+  const text = draft.value.trim()
+  if (!text || locked.value) return
+  sending.value = true
+  error.value = ''
+  try {
+    if (!current.value) {
+      const response = await request('/api/drafts', {})
+      conversations.value.unshift({ id: response.id, title: 'Новая витрина', phase: 'sources' })
+      open(response.id)
+    }
+    const id = crypto.randomUUID()
+    waiting.value = id
+    const receipt = await request(`/api/drafts/${current.value}/messages`, { event_id: id, expected_version: version.value, text })
+    waitingVersion.value = receipt.version
+    if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
+    draft.value = ''
+  } catch (failure) {
+    waiting.value = ''
+    error.value = failure.message
+  } finally {
+    sending.value = false
+  }
+}
+
+async function retry(message) {
+  if (locked.value) return
+  sending.value = true
+  waiting.value = message.id
+  error.value = ''
+  try {
+    await request(`/api/drafts/${current.value}/messages`, { event_id: message.id, expected_version: version.value, text: message.text })
+  } catch (failure) {
+    waiting.value = ''
+    error.value = failure.message
+  } finally {
+    sending.value = false
+  }
+}
+
+async function command(proposal) {
+  if (!current.value || locked.value) return
+  sending.value = true
+  error.value = ''
+  try {
+    const receipt = await request(`/api/drafts/${current.value}/commands`, { event_id: crypto.randomUUID(), expected_version: version.value, proposal })
+    waitingVersion.value = receipt.version
+    if (version.value >= waitingVersion.value) waitingVersion.value = 0
+  } catch (failure) {
+    error.value = failure.message
+  } finally {
+    sending.value = false
+  }
+}
+
+function saveKey(value) {
+  const names = value.split(',').map(name => name.trim()).filter(Boolean)
+  if (!names.length) return
+  command({ facts: names.map(name => ({ kind: 'key', table: keyTable.value, name, value: 'ключ' })) })
+}
+
+function saveSubscription(value) {
+  if (!value.trim()) return
+  command({ facts: [{ kind: 'subscription', table: subscriptionTable.value, name: '', value: value.trim() }] })
+}
+
+function toggleTheme() {
   theme.value = theme.value === 'light' ? 'dark' : 'light'
   localStorage.setItem('chat-theme', theme.value)
-  changing.value = true
-  clearTimeout(timer)
-  timer = setTimeout(() => { changing.value = false }, 420)
 }
 
-function reveal() {
-  expanded.value = true
-  sidebar.value = true
-}
-
-onBeforeUnmount(() => {
-  settle()
-  clearTimeout(timer)
+onMounted(async () => {
+  try {
+    const response = await fetch('/api/drafts')
+    if (!response.ok) throw new Error('Список диалогов недоступен')
+    conversations.value = await response.json()
+    const saved = localStorage.getItem('mart-active')
+    open(conversations.value.some(chat => chat.id === saved) ? saved : conversations.value[0]?.id || '')
+  } catch (failure) {
+    error.value = failure.message
+  }
 })
+
+onBeforeUnmount(() => stream?.close())
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'app-shell--collapsed': !expanded, 'app-shell--theme-changing': changing }" :data-theme="theme" data-testid="app-shell">
-    <Transition name="scrim"><div v-if="sidebar" class="sidebar-scrim" @click="sidebar = false"></div></Transition>
-    <aside class="sidebar" :class="{ 'sidebar--open': sidebar }" aria-label="Боковая панель" :aria-hidden="!expanded && !sidebar ? 'true' : undefined" :inert="!expanded && !sidebar">
+  <div class="app-shell" :class="{ 'app-shell--collapsed': !expanded }" :data-theme="theme" data-testid="app-shell">
+    <div v-if="sidebarOpen" class="sidebar-scrim" @click="sidebarOpen = false"></div>
+    <aside class="sidebar" :class="{ 'sidebar--open': sidebarOpen }" aria-label="Боковая панель" :aria-hidden="!expanded && !sidebarOpen ? 'true' : undefined" :inert="!expanded && !sidebarOpen">
       <div class="sidebar-top">
         <div class="brand-row">
-          <span class="brand">ChatGPT</span>
-          <button class="icon-button sidebar-collapse" type="button" data-testid="sidebar-collapse" aria-label="Скрыть боковую панель" @click="expanded = false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></svg>
-          </button>
-          <button class="icon-button sidebar-close" type="button" aria-label="Закрыть боковую панель" @click="sidebar = false">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19" /></svg>
-          </button>
+          <span class="brand">Витрина</span>
+          <button class="icon-button sidebar-collapse" aria-label="Скрыть боковую панель" type="button" @click="expanded = false">☰</button>
         </div>
-        <button class="sidebar-action" type="button" data-testid="new-chat" @click="fresh">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" /><path d="M16 3h5v5M21 3l-9 9" /></svg>
-          <span>Новый чат</span>
-        </button>
-        <div class="sidebar-links" aria-hidden="true">
-          <div class="sidebar-link"><span class="link-symbol">▧</span><span>Изображения</span></div>
-          <div class="sidebar-link"><span class="link-symbol">◉</span><span>Плагины</span></div>
-          <div class="sidebar-link"><span class="link-symbol">✧</span><span>Глубокое исследование</span></div>
-        </div>
-        <nav v-if="conversations.length" class="conversation-list" aria-label="История чатов">
-          <p class="history-title">Ваши чаты</p>
-          <button v-for="chat in conversations" :key="chat.id" class="conversation-item" :class="{ 'conversation-item--active': current === chat.id }" type="button" data-testid="conversation-item" :aria-current="current === chat.id ? 'page' : undefined" :title="chat.title" @click="open(chat.id)">
+        <button class="sidebar-action" type="button" data-testid="new-chat" @click="open('')">＋ <span>Новая витрина</span></button>
+        <nav class="conversation-list" aria-label="История диалогов">
+          <p class="history-title">Черновики</p>
+          <button v-for="chat in conversations" :key="chat.id" class="conversation-item" :class="{ 'conversation-item--active': current === chat.id }" type="button" data-testid="conversation-item" :aria-current="current === chat.id ? 'page' : undefined" @click="open(chat.id)">
             <span class="conversation-name">{{ chat.title }}</span>
           </button>
         </nav>
       </div>
       <div class="sidebar-bottom">
-        <button class="sidebar-action theme-action" type="button" data-testid="theme-toggle" :aria-label="theme === 'light' ? 'Включить тёмную тему' : 'Включить светлую тему'" @click="toggle">
-          <svg v-if="theme === 'light'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5 8.5 8.5 0 1 0 20.5 14.2Z" /></svg>
-          <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" /></svg>
-          <span>{{ theme === 'light' ? 'Тёмная тема' : 'Светлая тема' }}</span>
-        </button>
-        <p class="sidebar-note">Демонстрационный чат</p>
+        <button class="sidebar-action" type="button" data-testid="theme-toggle" @click="toggleTheme">{{ theme === 'light' ? 'Тёмная тема' : 'Светлая тема' }}</button>
+        <p class="sidebar-note">Диалоговое создание витрины</p>
       </div>
     </aside>
 
     <main class="chat-main">
       <header class="topbar">
-        <button class="icon-button menu-button" type="button" aria-label="Открыть боковую панель" @click="reveal">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
-        </button>
-        <button v-if="!expanded" class="icon-button desktop-open" type="button" data-testid="sidebar-expand" aria-label="Показать боковую панель" @click="expanded = true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></svg>
-        </button>
-        <span class="topbar-title">ChatGPT</span>
-        <span class="demo-badge">Демо</span>
+        <button class="icon-button menu-button" type="button" aria-label="Открыть боковую панель" @click="sidebarOpen = true">☰</button>
+        <button v-if="!expanded" class="icon-button desktop-open" type="button" aria-label="Показать боковую панель" @click="expanded = true">☰</button>
+        <span class="topbar-title">{{ selected?.title || 'Новая витрина' }}</span>
+        <span v-if="state" class="demo-badge">{{ state.phase }}</span>
       </header>
 
-      <div class="chat-stage" :class="{ 'chat-stage--empty': messages.length === 0 }">
-        <div v-if="messages.length === 0" class="welcome">
-          <h1>С чего начнем?</h1>
-        </div>
+      <div class="chat-stage" :class="{ 'chat-stage--empty': !hasContent }">
+        <div v-if="!hasContent" class="welcome"><h1>Опишите задачу и источники витрины</h1></div>
         <div v-else :key="current" ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
           <div class="message-column">
-            <article v-for="message in messages" :key="message.id" class="message" :class="[`message--${message.role}`, { 'message--enter': entrance.includes(message.id) }]" :data-testid="`${message.role}-message`">
-              <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}</div>
+            <article v-for="message in messages" :key="message.id" class="message" :class="`message--${message.role}`" :data-testid="`${message.role}-message`">
+              <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}<button v-if="message.status === 'error'" type="button" class="retry-button" :disabled="locked" @click="retry(message)">Повторить разбор</button></div>
               <div v-else class="assistant-turn">
-                <div class="assistant-message" :class="`assistant-message--${message.mode}`" role="status" :aria-label="message.text">
-                  <span v-if="message.pieces.length === 0" class="thinking" aria-hidden="true"><i></i><i></i><i></i></span>
-                  <span v-for="(piece, index) in message.pieces" :key="index" class="answer-piece" aria-hidden="true">{{ piece }}</span>
-                  <span v-if="busy && message.id === messages[messages.length - 1].id" class="cursor" aria-hidden="true"></span>
-                </div>
-                <div v-if="message.selected || (!busy && message.id === messages[messages.length - 1].id)" class="choice-list" role="group" aria-label="Варианты продолжения">
-                  <p class="choice-title">Что обсудим дальше?</p>
-                  <button v-for="option in message.selected ? [message.selected] : choices" :key="option" class="choice-option" :class="{ 'choice-option--selected': message.selected === option }" type="button" :disabled="Boolean(message.selected)" @click="choose(message, option)">{{ option }}</button>
-                </div>
+                <p v-if="message.id === messages.at(-1)?.id && state?.question_position" class="question-position" data-testid="question-position">Вопрос {{ state.question_position.current }} из {{ state.question_position.total }}</p>
+                <div class="assistant-message">{{ message.text }}</div>
+                <section v-if="message.id === messages.at(-1)?.id && keyTable" class="question-panel" aria-label="Выбор ключа">
+                  <p class="question-help">Выберите поле таблицы {{ keyTable }}. Для составного ключа введите поля через запятую.</p>
+                  <div class="question-options" role="group" aria-label="Возможные ключи"><button v-for="(name, index) in keyOptions" :key="name" type="button" class="question-option" :data-testid="index === 0 ? 'key-suggestion' : undefined" :disabled="locked" @click="saveKey(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
+                  <div class="question-custom"><input v-model="key" aria-label="Поля ключа" placeholder="Другой ответ"><button type="button" class="question-submit" :disabled="locked || !key.trim()" @click="saveKey(key)">Отправить</button></div>
+                </section>
+                <section v-if="message.id === messages.at(-1)?.id && subscriptionTable" class="question-panel" aria-label="Выбор подписки">
+                  <p class="question-help">Варианты для {{ subscriptionTable }} — предположения. Проверьте название перед выбором.</p>
+                  <div class="question-options" role="group" aria-label="Возможные названия подписки"><button v-for="name in subscriptionOptions" :key="name" type="button" class="question-option" :disabled="locked" @click="saveSubscription(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
+                  <div class="question-custom"><input v-model="subscription" aria-label="Название подписки" placeholder="Другой ответ"><button type="button" class="question-submit" data-testid="subscription-save" :disabled="locked || !subscription.trim()" @click="saveSubscription(subscription)">Отправить</button></div>
+                </section>
+                <section v-if="sources(message) && Object.keys(sources(message)).length" class="sources-section" aria-label="Сведения об источниках">
+                  <button type="button" class="disclosure-toggle sources-toggle" data-testid="sources-toggle" :aria-expanded="Boolean(sourcesOpen[message.id])" :aria-controls="`sources-${message.id}`" @click="sourcesOpen[message.id] = !sourcesOpen[message.id]"><span>Сведения об источниках</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
+                  <div :id="`sources-${message.id}`" class="sources-body" data-testid="sources-body" :hidden="!sourcesOpen[message.id]">
+                    <div v-for="(table, name) in sources(message)" :key="name" class="source-table">
+                      <strong>{{ table.schema || 'Схема не указана' }}.{{ name }}</strong>
+                      <p>Поля: {{ Object.entries(table.attributes).map(([field, type]) => `${field} ${type}`).join(', ') || 'не указаны' }}</p>
+                      <p>Ключ: {{ table.keys.join(', ') || 'не указан' }}</p>
+                      <p>Партиция: {{ table.partition || 'не указана' }} · Подписка: {{ table.subscription || 'не указана' }}</p>
+                      <p v-if="Object.keys(table.relations).length">Связи: {{ Object.entries(table.relations).map(([name, condition]) => `${name}: ${condition}`).join('; ') }}</p>
+                    </div>
+                  </div>
+                  <button v-if="message.id === messages.at(-1)?.id && !state.confirmed && state.question === 'Проверьте и подтвердите сведения об источниках'" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
+                </section>
               </div>
+              <section v-if="message.role === 'user' && actions(message).length" class="progress-section" :aria-label="action(message)">
+                <button type="button" class="disclosure-toggle progress-toggle" data-testid="progress-toggle" :aria-expanded="Boolean(progressOpen[message.id])" :aria-controls="`progress-${message.id}`" @click="progressOpen[message.id] = !progressOpen[message.id]"><span>{{ action(message) }}</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
+                <ol :id="`progress-${message.id}`" class="progress-steps" data-testid="progress-body" :hidden="!progressOpen[message.id]"><li v-for="(item, index) in actions(message)" :key="index">{{ item.text }}</li></ol>
+              </section>
             </article>
+            <section v-if="state?.profile" class="result-card">
+              <h2>Отчёт профилирования</h2><p>{{ state.profile.summary }}</p>
+              <button v-if="!state.profile_accepted" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'continue_profile', artifact_id: state.profile.id })">Продолжить</button>
+            </section>
+            <section v-if="state?.prototype" class="result-card">
+              <h2>Алгоритм</h2><p>{{ state.prototype.algorithm }}</p>
+              <div v-if="!state.algorithm_accepted" class="choice-list">
+                <button type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'accept_algorithm', artifact_id: state.prototype.id })">Принять алгоритм</button>
+                <input v-model="revision" aria-label="Правка алгоритма" placeholder="Опишите правку">
+                <button type="button" class="choice-option" :disabled="locked || !revision.trim()" @click="command({ intent: 'revise_algorithm', artifact_id: state.prototype.id, revision }); revision = ''">Исправить</button>
+              </div>
+            </section>
+            <section v-if="state?.phase === 'assembly' && !state.target" class="result-card">
+              <h2>Имя целевой таблицы</h2>
+              <input v-model="target" aria-label="Имя целевой таблицы" placeholder="Например, mart_orders">
+              <button type="button" class="choice-option" :disabled="locked || !target.trim()" @click="command({ target }); target = ''">Сохранить имя</button>
+            </section>
+            <section v-if="state?.result" class="result-card"><h2>Витрина готова</h2><p>{{ state.result.summary }}: {{ state.result.target }}</p></section>
           </div>
         </div>
-
         <div class="composer-area">
+          <p v-if="error" class="error-message" role="alert">{{ error }}</p>
           <form class="composer" @submit.prevent="send">
-            <span class="composer-plus" aria-hidden="true">+</span>
-            <textarea v-model="draft" aria-label="Сообщение" placeholder="Спросите ChatGPT" rows="1" @keydown.enter.exact.prevent="send"></textarea>
-            <button class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="!draft.trim() || busy">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>
-            </button>
+            <textarea v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="2" @keydown.enter.exact.prevent="send"></textarea>
+            <button class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="!draft.trim() || locked">↑</button>
           </form>
-          <p v-if="messages.length > 0" class="composer-caption">Ответы заданы заранее и не создаются ИИ</p>
+          <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>
         </div>
       </div>
-      <p v-if="messages.length === 0" class="page-caption">Ответы заданы заранее и не создаются ИИ</p>
     </main>
   </div>
 </template>

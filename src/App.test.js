@@ -1,211 +1,260 @@
-import { mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
-import { describe, expect, it, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 
-describe('Локальный чат', () => {
-  it('показывает отправленное сообщение', async () => {
-    localStorage.clear()
+const streams = []
+
+class Stream {
+  constructor(url) {
+    this.url = url
+    streams.push(this)
+  }
+
+  close() {}
+
+  emit(payload) {
+    this.onmessage({ data: JSON.stringify(payload) })
+  }
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  streams.length = 0
+  vi.stubGlobal('EventSource', Stream)
+  vi.stubGlobal('fetch', vi.fn(async url => ({
+    ok: true,
+    json: async () => url === '/api/drafts' ? [{ id: 'draft-7', title: 'Витрина заказов', phase: 'sources', version: 2 }] : {},
+  })))
+})
+
+describe('Серверный диалог витрины', () => {
+  it('не показывает отдельную карточку уточнения из снимка SSE', async () => {
     const view = mount(App)
-    await view.get('textarea').setValue('Привет')
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите подписку orders', messages: [{ id: 'm1', role: 'user', text: 'Витрина заказов' }], progress: [] } } })
+    await flushPromises()
+    const visible = view.find('[data-testid="question"]').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('держит ход работы закрытым до выбора пользователя', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Заказы', status: 'done' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Проверены источники' }] } } })
+    await flushPromises()
+    const hidden = view.get('[data-testid="progress-body"]').attributes('hidden') !== undefined
+    view.unmount()
+    expect(hidden).toBe(true)
+  })
+
+  it('показывает действия под сообщением, которое их запустило', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', activity: 'Разбираю сообщение', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Витрина заказов', status: 'pending' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Разбираю сообщение' }] } } })
+    await flushPromises()
+    const inside = view.get('[data-testid="user-message"]').find('[data-testid="progress-toggle"]').exists()
+    view.unmount()
+    expect(inside).toBe(true)
+  })
+
+  it('оставляет действия под прежним сообщением после нового хода', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', activity: 'Уточняю схему таблицы', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Заказы', status: 'done' }, { id: 'turn-9', role: 'user', text: 'Таблица orders', status: 'pending' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Проверяю источники' }, { turn: 'turn-9', stage: 'sources', text: 'Разбираю сообщение' }] } } })
+    await flushPromises()
+    const titles = view.findAll('[data-testid="user-message"]').map(item => item.get('[data-testid="progress-toggle"]').text())
+    view.unmount()
+    expect(titles).toEqual(['Проверяю источники', 'Уточняю схему таблицы'])
+  })
+
+  it('называет блок текущим действием агента, а не этапом', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', activity: 'Проверяю поля таблицы', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Заказы', status: 'pending' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Сведения получены' }] } } })
+    await flushPromises()
+    const title = view.get('[data-testid="progress-toggle"]').text()
+    view.unmount()
+    expect(title).toBe('Проверяю поля таблицы')
+  })
+
+  it('меняет название действия при обновлении того же этапа', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', activity: 'Разбираю сообщение', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Заказы', status: 'pending' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Сообщение получено' }] } } })
+    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', activity: 'Проверяю источники', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Заказы', status: 'pending' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Сообщение получено' }] } } })
+    await flushPromises()
+    const title = view.get('[data-testid="progress-toggle"]').text()
+    view.unmount()
+    expect(title).toBe('Проверяю источники')
+  })
+
+  it('не закрепляет старые записи без связи с сообщением', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите схему таблицы транзакции', messages: [], progress: [{ stage: 'sources', text: 'Получены сведения' }] } } })
+    await flushPromises()
+    const visible = view.find('[data-testid="progress-toggle"]').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('показывает ход работы как строку без отдельной карточки', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: '', messages: [{ id: 'turn-8', role: 'user', text: 'Заказы', status: 'done' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Проверены источники' }] } } })
+    await flushPromises()
+    const inline = view.get('[data-testid="progress-toggle"]').element.closest('.progress-card') === null
+    view.unmount()
+    expect(inline).toBe(true)
+  })
+
+  it('скрывает сведения об источниках до раскрытия флажка', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Проверьте и подтвердите сведения об источниках', confirmed: false, messages: [{ id: 'm1', role: 'assistant', text: 'Проверьте сведения', sources: { orders: { schema: 'sales', attributes: { id: 'integer' }, keys: ['id'], partition: '', subscription: '', relations: {} } } }], progress: [], tables: {} } } })
+    await flushPromises()
+    const hidden = view.get('[data-testid="sources-body"]').attributes('hidden') !== undefined
+    view.unmount()
+    expect(hidden).toBe(true)
+  })
+
+  it('раскрывает сведения об источниках по флажку', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: '', messages: [{ id: 'm1', role: 'assistant', text: 'Проверьте сведения', sources: { orders: { schema: 'sales', attributes: { id: 'integer' }, keys: ['id'], partition: '', subscription: '', relations: {} } } }], progress: [], tables: {} } } })
+    await flushPromises()
+    await view.get('[data-testid="sources-toggle"]').trigger('click')
+    const details = view.get('[data-testid="sources-body"]').text()
+    view.unmount()
+    expect(details).toContain('sales.orders')
+  })
+
+  it('оставляет подтверждение источников доступным при закрытых сведениях', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Проверьте и подтвердите сведения об источниках', confirmed: false, messages: [{ id: 'm1', role: 'assistant', text: 'Проверьте сведения', sources: { orders: { schema: 'sales', attributes: {}, keys: [], partition: '', subscription: '', relations: {} } } }], progress: [], tables: {} } } })
+    await flushPromises()
+    const visible = view.get('.sources-section .choice-option').isVisible()
+    view.unmount()
+    expect(visible).toBe(true)
+  })
+
+  it('не показывает сведения об источниках при вопросе о схеме', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите схему таблицы orders', messages: [{ id: 'm1', role: 'assistant', text: 'Укажите схему таблицы orders' }], progress: [], tables: { orders: { schema: '', attributes: {}, keys: [], partition: '', subscription: '', relations: {} } } } } })
+    await flushPromises()
+    const visible = view.find('.sources-section').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('держит сведения об источниках под ответом, где их предложили проверить', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Проверьте и подтвердите сведения об источниках', confirmed: false, messages: [{ id: 'm1', role: 'assistant', text: 'Проверьте сведения', sources: { orders: { schema: 'sales', attributes: {}, keys: [], partition: '', subscription: '', relations: {} } } }], progress: [], tables: {} } } })
+    await flushPromises()
+    const inside = view.get('[data-testid="assistant-message"]').find('.sources-section').exists()
+    view.unmount()
+    expect(inside).toBe(true)
+  })
+
+  it('не повторяет прежний вопрос во время обработки нового сообщения', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите схему таблицы orders', messages: [{ id: 'turn-8', role: 'user', text: 'Схема sales', status: 'pending' }], progress: [{ turn: 'turn-8', stage: 'sources', text: 'Разбираю сообщение' }] } } })
+    await flushPromises()
+    const visible = view.find('[data-testid="question"]').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('не повторяет вопрос после ответа ассистента', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите схему', messages: [{ id: 'm1', role: 'assistant', text: 'Укажите схему' }], progress: [] } } })
+    await flushPromises()
+    const repeated = view.find('[data-testid="question"]').exists()
+    view.unmount()
+    expect(repeated).toBe(false)
+  })
+
+  it('не выдаёт повтор вопроса за ход работы', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите схему', messages: [{ id: 'm1', role: 'assistant', text: 'Укажите схему' }], progress: [{ stage: 'sources', text: 'Укажите схему' }] } } })
+    await flushPromises()
+    const repeated = view.find('[data-testid="progress-toggle"]').exists()
+    view.unmount()
+    expect(repeated).toBe(false)
+  })
+
+  it('создаёт серверный черновик перед первым сообщением', async () => {
+    fetch.mockImplementation(async (url, options) => ({
+      ok: true,
+      json: async () => url === '/api/drafts' && !options ? [] : url === '/api/drafts' ? { id: 'draft-new', version: 0 } : { version: 1 },
+    }))
+    const view = mount(App)
+    await flushPromises()
+    await view.get('textarea').setValue('Витрина заказов')
     await view.get('form').trigger('submit')
-    const message = view.get('[data-testid="user-message"]').text()
+    await flushPromises()
+    const urls = fetch.mock.calls.map(call => call[0])
     view.unmount()
-    expect(message).toBe('Привет')
+    expect(urls).toEqual(['/api/drafts', '/api/drafts', '/api/drafts/draft-new/messages'])
   })
 
-  it('очищает переписку при создании нового чата', async () => {
-    localStorage.clear()
+  it('предлагает ключ из полей таблицы и позволяет выбрать его', async () => {
     const view = mount(App)
-    await view.get('textarea').setValue('Тест')
-    await view.get('form').trigger('submit')
-    await view.get('[data-testid="new-chat"]').trigger('click')
-    const count = view.findAll('[data-testid="user-message"]').length
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите ключ таблицы transactions', messages: [{ id: 'm1', role: 'assistant', text: 'Укажите ключ таблицы transactions' }], progress: [], tables: { transactions: { schema: 'default', attributes: { code: 'BIGINT', id: 'BIGINT' }, keys: [], partition: 'нет', subscription: '', relations: {} } } } } })
+    await flushPromises()
+    await view.get('[data-testid="key-suggestion"]').trigger('click')
+    const proposal = JSON.parse(fetch.mock.calls.at(-1)[1].body).proposal
     view.unmount()
-    expect(count).toBe(0)
+    expect(proposal.facts[0]).toEqual({ kind: 'key', table: 'transactions', name: 'id', value: 'ключ' })
   })
 
-  it('переключает светлую тему на тёмную', async () => {
-    localStorage.clear()
-    localStorage.setItem('chat-theme', 'light')
+  it('показывает номер текущего вопроса рядом с предложенными вариантами', async () => {
     const view = mount(App)
-    await view.get('[data-testid="theme-toggle"]').trigger('click')
-    const theme = view.get('[data-testid="app-shell"]').attributes('data-theme')
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите ключ таблицы transactions', question_position: { current: 5, total: 7 }, messages: [{ id: 'm1', role: 'assistant', text: 'Укажите ключ таблицы transactions' }], progress: [], tables: { transactions: { schema: 'sales', attributes: { id: 'BIGINT' }, keys: [], partition: '', subscription: '', relations: {} } } } } })
+    await flushPromises()
+    const label = view.get('[data-testid="question-position"]').text()
     view.unmount()
-    expect(theme).toBe('dark')
+    expect(label).toBe('Вопрос 5 из 7')
   })
 
-  it('запускает анимацию при переключении темы', async () => {
-    localStorage.clear()
-    vi.useFakeTimers()
+  it('показывает предложенные варианты внутри ответа ассистента', async () => {
     const view = mount(App)
-    await view.get('[data-testid="theme-toggle"]').trigger('click')
-    const changing = view.get('[data-testid="app-shell"]').classes().includes('app-shell--theme-changing')
-    vi.runAllTimers()
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите ключ таблицы transactions', question_position: { current: 5, total: 7 }, messages: [{ id: 'm1', role: 'assistant', text: 'Укажите ключ таблицы transactions' }], progress: [], tables: { transactions: { schema: 'sales', attributes: { id: 'BIGINT' }, keys: [], partition: '', subscription: '', relations: {} } } } } })
+    await flushPromises()
+    const inline = view.get('[data-testid="assistant-message"]').find('[data-testid="key-suggestion"]').exists()
     view.unmount()
-    vi.useRealTimers()
-    expect(changing).toBe(true)
+    expect(inline).toBe(true)
   })
 
-  it('завершает анимацию переключения темы', async () => {
-    localStorage.clear()
-    vi.useFakeTimers()
+  it('оформляет варианты ответа отдельными строками', async () => {
     const view = mount(App)
-    await view.get('[data-testid="theme-toggle"]').trigger('click')
-    await vi.runAllTimersAsync()
-    await nextTick()
-    const changing = view.get('[data-testid="app-shell"]').classes().includes('app-shell--theme-changing')
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите название подписки таблицы transactions', question_position: { current: 7, total: 7 }, messages: [{ id: 'm1', role: 'assistant', text: 'Укажите название подписки таблицы transactions' }], progress: [], tables: { transactions: { schema: 'sales', attributes: { id: 'BIGINT' }, keys: ['id'], partition: 'нет', subscription: '', relations: {} } } } } })
+    await flushPromises()
+    const choices = view.findAll('.question-option').length
     view.unmount()
-    vi.useRealTimers()
-    expect(changing).toBe(false)
+    expect(choices).toBe(2)
   })
 
-  it('передаёт экранному диктору цельный текст ответа', async () => {
-    localStorage.clear()
+  it('принимает название подписки, введённое пользователем', async () => {
     const view = mount(App)
-    await view.get('textarea').setValue('Вопрос')
-    await view.get('form').trigger('submit')
-    const label = view.get('[data-testid="assistant-message"] .assistant-message').attributes('aria-label')
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', question: 'Укажите название подписки таблицы transactions', messages: [{ id: 'm1', role: 'assistant', text: 'Укажите название подписки таблицы transactions' }], progress: [], tables: { transactions: { schema: 'default', attributes: { id: 'BIGINT' }, keys: ['id'], partition: 'нет', subscription: '', relations: {} } } } } })
+    await flushPromises()
+    await view.get('[aria-label="Название подписки"]').setValue('unusual-feed.2026')
+    await view.get('[data-testid="subscription-save"]').trigger('click')
+    const proposal = JSON.parse(fetch.mock.calls.at(-1)[1].body).proposal
     view.unmount()
-    expect(label).toBe('Понял вас. Давайте разберём это шаг за шагом.')
-  })
-
-  it('показывает варианты продолжения после ответа', async () => {
-    localStorage.clear()
-    vi.useFakeTimers()
-    const view = mount(App)
-    await view.get('textarea').setValue('Вопрос')
-    await view.get('form').trigger('submit')
-    await vi.runAllTimersAsync()
-    await nextTick()
-    const labels = view.findAll('.choice-option').map(option => option.text())
-    view.unmount()
-    vi.useRealTimers()
-    expect(labels).toEqual(['Расскажи подробнее', 'Приведи пример', 'Другой вариант'])
-  })
-
-  it('отправляет выбранный вариант как новое сообщение', async () => {
-    localStorage.clear()
-    vi.useFakeTimers()
-    const view = mount(App)
-    await view.get('textarea').setValue('Вопрос')
-    await view.get('form').trigger('submit')
-    await vi.runAllTimersAsync()
-    await nextTick()
-    await view.get('.choice-option').trigger('click')
-    const message = view.findAll('[data-testid="user-message"]').at(-1).text()
-    view.unmount()
-    vi.useRealTimers()
-    expect(message).toBe('Расскажи подробнее')
-  })
-
-  it('отмечает выбранный вариант', async () => {
-    localStorage.clear()
-    vi.useFakeTimers()
-    const view = mount(App)
-    await view.get('textarea').setValue('Вопрос')
-    await view.get('form').trigger('submit')
-    await vi.runAllTimersAsync()
-    await nextTick()
-    await view.get('.choice-option').trigger('click')
-    const label = view.get('.choice-option--selected').text()
-    view.unmount()
-    vi.useRealTimers()
-    expect(label).toBe('Расскажи подробнее')
-  })
-
-  it('добавляет названный диалог в левую панель', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('textarea').setValue('  План   запуска  ')
-    await view.get('form').trigger('submit')
-    const item = view.get('[data-testid="conversation-item"]')
-    const state = [item.text(), item.attributes('aria-current')]
-    view.unmount()
-    expect(state).toEqual(['План запуска', 'page'])
-  })
-
-  it('хранит прежний диалог после создания нового', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('textarea').setValue('Первый')
-    await view.get('form').trigger('submit')
-    await view.get('[data-testid="new-chat"]').trigger('click')
-    await view.get('textarea').setValue('Второй')
-    await view.get('form').trigger('submit')
-    const titles = view.findAll('[data-testid="conversation-item"]').map(item => item.text())
-    view.unmount()
-    expect(titles).toEqual(['Второй', 'Первый'])
-  })
-
-  it('открывает сохранённый диалог из левой панели', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('textarea').setValue('Первый')
-    await view.get('form').trigger('submit')
-    await view.get('[data-testid="new-chat"]').trigger('click')
-    await view.get('textarea').setValue('Второй')
-    await view.get('form').trigger('submit')
-    await view.findAll('[data-testid="conversation-item"]').at(1).trigger('click')
-    const message = view.get('[data-testid="user-message"]').text()
-    view.unmount()
-    expect(message).toBe('Первый')
-  })
-
-  it('восстанавливает диалог после повторного открытия страницы', async () => {
-    localStorage.clear()
-    const first = mount(App)
-    await first.get('textarea').setValue('Сохранённый вопрос')
-    await first.get('form').trigger('submit')
-    first.unmount()
-    const second = mount(App)
-    const message = second.get('[data-testid="user-message"]').text()
-    second.unmount()
-    expect(message).toBe('Сохранённый вопрос')
-  })
-
-  it('сворачивает боковую панель', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('[data-testid="sidebar-collapse"]').trigger('click')
-    const collapsed = view.get('[data-testid="app-shell"]').classes().includes('app-shell--collapsed')
-    view.unmount()
-    expect(collapsed).toBe(true)
-  })
-
-  it('открывает боковую панель после сворачивания', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('[data-testid="sidebar-collapse"]').trigger('click')
-    await view.get('[data-testid="sidebar-expand"]').trigger('click')
-    const collapsed = view.get('[data-testid="app-shell"]').classes().includes('app-shell--collapsed')
-    view.unmount()
-    expect(collapsed).toBe(false)
-  })
-
-  it('пересоздаёт область переписки при открытии другого диалога', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('textarea').setValue('Первый')
-    await view.get('form').trigger('submit')
-    await view.get('[data-testid="new-chat"]').trigger('click')
-    await view.get('textarea').setValue('Второй')
-    await view.get('form').trigger('submit')
-    await view.findAll('[data-testid="conversation-item"]').at(1).trigger('click')
-    const previous = view.get('[role="log"]').element
-    await view.findAll('[data-testid="conversation-item"]').at(0).trigger('click')
-    const opened = view.get('[role="log"]').element
-    view.unmount()
-    expect(opened).not.toBe(previous)
-  })
-
-  it('помечает новые сообщения для анимации', async () => {
-    localStorage.clear()
-    const view = mount(App)
-    await view.get('textarea').setValue('Проверка')
-    await view.get('form').trigger('submit')
-    const count = view.findAll('.message--enter').length
-    view.unmount()
-    expect(count).toBe(2)
+    expect(proposal.facts[0].value).toBe('unusual-feed.2026')
   })
 })

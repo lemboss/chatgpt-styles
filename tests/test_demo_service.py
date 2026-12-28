@@ -1,0 +1,260 @@
+import tempfile
+import unittest
+import asyncio
+from uuid import uuid4
+
+from workflow.demo_rules import decide, empty
+from workflow.demo_service import DemoService, MockTools, answer, grounded, linked
+from workflow.demo_storage import Conflict, FileDrafts
+
+
+class Dialog:
+    """Возвращает известное предложение вместо сетевого вызова модели."""
+
+    async def interpret(self, text, state):
+        return {"description": text, "facts": [{"kind": "table", "table": "orders", "name": "", "value": ""}], "intent": ""}
+
+
+class FlakyDialog:
+    """Сначала возвращает ошибку, затем распознаёт то же сообщение."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def interpret(self, text, state):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("Network unavailable")
+        return {"description": text, "facts": [], "intent": ""}
+
+
+class MissingKeyDialog:
+    """Сообщает об отсутствии настроенного доступа к модели."""
+
+    async def interpret(self, text, state):
+        raise RuntimeError("GigaChat authorization key is missing")
+
+
+class ConflictOnceDrafts(FileDrafts):
+    """Имитирует одну конкурентную запись при запуске задания."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.failed = False
+
+    async def commit(self, identifier, expected, state, records, receipt="", fingerprint="", journal=()):
+        if not self.failed and any(record["type"] == "job_progress" for record in records):
+            self.failed = True
+            raise Conflict("Concurrent change")
+        return await super().commit(identifier, expected, state, records, receipt, fingerprint, journal)
+
+
+class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
+    """Проверяет вопрос после разбора первого сообщения."""
+
+    async def test_first_message_cannot_invent_source_tables(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            await service.interpret(draft["id"], "turn-8")
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual((saved["state"]["tables"], saved["state"]["question"]), ({}, "Назовите хотя бы одну исходную таблицу"))
+
+    async def test_missing_source_answer_explains_next_step(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина транзакций и платежей")
+            await service.interpret(draft["id"], "turn-8")
+            saved = await service.snapshot(draft["id"])
+            self.assertIn("Название витрины", saved["state"]["messages"][-1]["text"])
+
+    async def test_first_message_cannot_become_target_name(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина транзакций и платежей")
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual(saved["state"]["title"], "Новая витрина")
+
+    async def test_received_message_names_active_interpretation(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual(saved["state"]["activity"], "Разбираю сообщение")
+
+    async def test_received_action_belongs_to_its_message(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual(saved["state"]["progress"][-1]["turn"], "turn-8")
+
+    async def test_confirmation_message_keeps_source_snapshot(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            facts = [
+                {"kind": "schema", "table": "orders", "name": "", "value": "sales"},
+                {"kind": "attribute", "table": "orders", "name": "id", "value": "BIGINT"},
+                {"kind": "key", "table": "orders", "name": "id", "value": "ключ"},
+                {"kind": "partition", "table": "orders", "name": "", "value": "нет"},
+                {"kind": "subscription", "table": "orders", "name": "", "value": "orders_feed"},
+            ]
+            await service.command(draft["id"], "turn-8", 0, {"description": "Витрина заказов", "facts": facts})
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual(saved["state"]["messages"][-1]["sources"]["orders"]["schema"], "sales")
+
+    def test_old_question_action_returns_to_its_message(self):
+        state = empty("draft-7")
+        state["messages"].append({"id": "turn-8", "role": "user", "text": "Заказы", "status": "done"})
+        state["progress"].append({"stage": "sources", "text": "Укажите схему таблицы orders"})
+        document = {"state": state, "events": [{"type": "question", "data": {"text": "Укажите схему таблицы orders", "turn": "turn-8"}}]}
+        self.assertEqual(linked(document)["state"]["progress"][-1], {"stage": "sources", "text": "Уточняю схему таблицы orders", "turn": "turn-8"})
+
+    def test_unrelated_question_cannot_replace_saved_description(self):
+        state = empty("draft-7")
+        state["task"] = "Витрина транзакций и платежей"
+        proposal = grounded({"description": "Уточните противоречия", "facts": []}, "Что значит уточните?", state)
+        self.assertEqual(proposal["description"], "")
+
+    def test_first_description_keeps_user_words(self):
+        state = empty("draft-7")
+        proposal = grounded({"description": "Для витрины требуется ключ GigaChat", "facts": []}, "витрина платежей и транзакций", state)
+        self.assertEqual(proposal["description"], "витрина платежей и транзакций")
+
+    def test_retry_request_cannot_become_task(self):
+        state = empty("draft-7")
+        proposal = grounded({"description": "Ещё раз", "facts": []}, "еще раз", state)
+        self.assertEqual(proposal["description"], "")
+
+    def test_unrelated_question_cannot_add_source_facts(self):
+        state = empty("draft-7")
+        state["tables"]["transactions"] = {"schema": "", "subscription": "", "attributes": {}, "keys": [], "partition": "", "relations": {}}
+        proposal = grounded({"facts": [{"kind": "schema", "table": "transactions", "name": "", "value": "default"}]}, "Что значит уточните?", state)
+        self.assertEqual(proposal["facts"], [])
+
+    def test_key_question_also_names_remaining_subscription(self):
+        state = empty("draft-7")
+        state["task"] = "Витрина"
+        state["tables"]["transactions"] = {"schema": "default", "subscription": "", "attributes": {"id": "BIGINT"}, "keys": [], "partition": "нет", "relations": {}}
+        state["question"] = "Укажите ключ таблицы transactions"
+        self.assertIn("подписки таблицы transactions", answer(state))
+
+    async def test_confirmed_sources_reach_one_final_result(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            draft = await service.create()
+            facts = [
+                {"kind": "table", "table": "orders", "name": "", "value": ""},
+                {"kind": "schema", "table": "orders", "name": "", "value": "sales"},
+                {"kind": "attribute", "table": "orders", "name": "id", "value": "bigint"},
+                {"kind": "key", "table": "orders", "name": "id", "value": "ключ"},
+                {"kind": "partition", "table": "orders", "name": "", "value": "нет"},
+                {"kind": "subscription", "table": "orders", "name": "", "value": "orders_feed"},
+            ]
+            turn = str(uuid4())
+            await service.command(draft["id"], turn, 0, {"description": "Витрина заказов", "facts": facts, "intent": "confirm_sources"})
+            for _ in range(100):
+                saved = await service.snapshot(draft["id"])
+                if saved["state"]["profile"]:
+                    break
+                await asyncio.sleep(0.02)
+            await service.command(draft["id"], str(uuid4()), saved["version"], {"intent": "continue_profile", "artifact_id": saved["state"]["profile"]["id"]})
+            for _ in range(100):
+                saved = await service.snapshot(draft["id"])
+                if saved["state"]["prototype"]:
+                    break
+                await asyncio.sleep(0.02)
+            previous = saved["state"]["prototype"]["id"]
+            report = saved["state"]["profile"]["id"]
+            await service.command(draft["id"], str(uuid4()), saved["version"], {"intent": "revise_algorithm", "artifact_id": previous, "revision": "Считать только оплаченные заказы"})
+            for _ in range(100):
+                saved = await service.snapshot(draft["id"])
+                if saved["state"]["prototype"] and saved["state"]["prototype"]["id"] != previous:
+                    break
+                await asyncio.sleep(0.02)
+            await service.command(draft["id"], str(uuid4()), saved["version"], {"intent": "accept_algorithm", "artifact_id": saved["state"]["prototype"]["id"]})
+            for _ in range(100):
+                saved = await service.snapshot(draft["id"])
+                if saved["state"]["physical"]:
+                    break
+                await asyncio.sleep(0.02)
+            target_turn = str(uuid4())
+            await service.command(draft["id"], target_turn, saved["version"], {"target": "mart_orders"})
+            for _ in range(100):
+                saved = await service.snapshot(draft["id"])
+                if saved["state"]["result"]:
+                    break
+                await asyncio.sleep(0.02)
+            previous_version = saved["version"]
+            await service.command(draft["id"], target_turn, 0, {"target": "mart_orders"})
+            saved = await service.snapshot(draft["id"])
+            started = next(entry for entry in saved["journal"] if entry["kind"] == "tool_started")
+            self.assertEqual((saved["state"]["phase"], saved["state"]["result"]["target"], started["turn"], saved["state"]["profile"]["id"], "Считать только оплаченные заказы" in saved["state"]["prototype"]["algorithm"], saved["version"]), ("complete", "mart_orders", turn, report, True, previous_version))
+
+    async def test_restart_launches_saved_pending_action(self):
+        with tempfile.TemporaryDirectory() as path:
+            drafts = FileDrafts(path)
+            state = empty("draft-7")
+            state["task"] = "Витрина заказов"
+            state["tables"]["orders"] = {"schema": "sales", "subscription": "feed", "attributes": {"id": "bigint"}, "keys": ["id"], "partition": "нет", "relations": {}}
+            draft = await drafts.create("draft-7", state)
+            decision = decide(draft["state"], {"intent": "confirm_sources"}, "turn-8")
+            await drafts.commit("draft-7", 0, decision["state"], decision["events"])
+            service = DemoService(FileDrafts(path), Dialog(), MockTools())
+            await service.recover()
+            for _ in range(100):
+                saved = await service.snapshot("draft-7")
+                if saved["state"]["profile"]:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(saved["state"]["profile"]["id"], decision["action"]["id"])
+
+    async def test_model_failure_keeps_message_for_same_identifier_retry(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), FlakyDialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            await service.interpret(draft["id"], "turn-8")
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            await service.interpret(draft["id"], "turn-8")
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual([(item["id"], item["status"]) for item in saved["state"]["messages"] if item["role"] == "user"], [("turn-8", "done")])
+
+    async def test_missing_model_key_names_actual_reason(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), MissingKeyDialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина платежей")
+            await service.interpret(draft["id"], "turn-8")
+            saved = await service.snapshot(draft["id"])
+            self.assertIn("ключ GigaChat", saved["state"]["question"])
+
+    async def test_model_failure_explains_itself_in_chat(self):
+        with tempfile.TemporaryDirectory() as path:
+            service = DemoService(FileDrafts(path), MissingKeyDialog(), MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина платежей")
+            await service.interpret(draft["id"], "turn-8")
+            saved = await service.snapshot(draft["id"])
+            self.assertEqual(saved["state"]["messages"][-1]["role"], "assistant")
+
+    async def test_job_start_retries_a_concurrent_store_conflict(self):
+        with tempfile.TemporaryDirectory() as path:
+            drafts = ConflictOnceDrafts(path)
+            state = empty("draft-7")
+            state["task"] = "Витрина"
+            state["tables"]["orders"] = {"schema": "sales", "subscription": "feed", "attributes": {"id": "bigint"}, "keys": ["id"], "partition": "нет", "relations": {}}
+            state["confirmed"] = True
+            await drafts.create("draft-7", state)
+            decision = decide(state, {}, "turn-8")
+            await drafts.commit("draft-7", 0, decision["state"], decision["events"])
+            service = DemoService(drafts, Dialog(), MockTools())
+            await service.run("draft-7", decision["action"])
+            saved = await service.snapshot("draft-7")
+            self.assertEqual(saved["state"]["profile"]["id"], decision["action"]["id"])

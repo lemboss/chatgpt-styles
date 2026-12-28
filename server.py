@@ -1,0 +1,130 @@
+"""HTTP API и поток событий демонстрационного сценария витрины."""
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from workflow.dialog_config import dialog
+from workflow.demo_service import DemoService, MockTools
+from workflow.demo_storage import Conflict, FileDrafts, FormatError
+
+
+class Message(BaseModel):
+    """Проверяет входное сообщение и версию открытого черновика."""
+
+    model_config = ConfigDict(extra="forbid")
+    event_id: str = Field(min_length=1)
+    expected_version: int = Field(ge=0)
+    text: str = Field(min_length=1)
+
+
+class Command(BaseModel):
+    """Проверяет явную предметную команду интерфейса."""
+
+    model_config = ConfigDict(extra="forbid")
+    event_id: str = Field(min_length=1)
+    expected_version: int = Field(ge=0)
+    proposal: dict
+
+
+async def stream_events(service, identifier, cursor, document):
+    index = len(document["events"]) if cursor is None or cursor < 0 or cursor > len(document["events"]) else cursor
+    if cursor is None or cursor < 0 or cursor > len(document["events"]):
+        payload = {"type": "snapshot", "version": document["version"], "data": {"state": document["state"]}}
+        yield f"id: {index}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    while True:
+        current = await service.snapshot(identifier)
+        for event in current["events"]:
+            if event["id"] > index:
+                index = event["id"]
+                yield f"id: {index}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+        yield ": keepalive\n\n"
+        await asyncio.sleep(0.5)
+
+
+def create_app(service=None):
+    service = service or DemoService(FileDrafts(os.getenv("MART_DATA_DIR", "data/drafts")), dialog(Path(__file__).with_name("config.yaml")), MockTools())
+
+    @asynccontextmanager
+    async def lifespan(app):
+        await service.recover()
+        yield
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.get("/api/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.post("/api/drafts")
+    async def create():
+        document = await service.create()
+        return {"id": document["id"], "version": document["version"]}
+
+    @app.get("/api/drafts")
+    async def listing():
+        return await service.list()
+
+    @app.get("/api/drafts/{identifier}")
+    async def snapshot(identifier: str):
+        try:
+            document = await service.snapshot(identifier)
+            return {"id": identifier, "version": document["version"], "cursor": len(document["events"]), "state": document["state"]}
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        except FormatError:
+            raise HTTPException(500, "Draft format is invalid")
+
+    @app.post("/api/drafts/{identifier}/messages")
+    async def message(identifier: str, payload: Message):
+        try:
+            receipt = await service.receive(identifier, payload.event_id, payload.expected_version, payload.text)
+            service.launch(service.interpret(identifier, payload.event_id))
+            return {"event_id": payload.event_id, **receipt}
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        except Conflict:
+            raise HTTPException(409, "Draft version has changed")
+        except ValueError as error:
+            raise HTTPException(422, str(error))
+
+    @app.post("/api/drafts/{identifier}/commands")
+    async def command(identifier: str, payload: Command):
+        try:
+            receipt = await service.command(identifier, payload.event_id, payload.expected_version, payload.proposal)
+            return {"event_id": payload.event_id, **receipt}
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        except Conflict:
+            raise HTTPException(409, "Draft version has changed")
+        except ValueError as error:
+            raise HTTPException(422, str(error))
+
+    @app.get("/api/drafts/{identifier}/events")
+    async def events(identifier: str, last_event_id: str | None = Header(None), since: int | None = Query(None)):
+        try:
+            document = await service.snapshot(identifier)
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        cursor = since if since is not None else int(last_event_id) if last_event_id and last_event_id.isdigit() else None
+
+        return StreamingResponse(stream_events(service, identifier, cursor, document), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/drafts/{identifier}/journal")
+    async def journal(identifier: str, turn: str = "", stage: str = "", tool: str = "", kind: str = "", outcome: str = "", since: str = "", until: str = ""):
+        try:
+            entries = (await service.snapshot(identifier))["journal"]
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        return [entry for entry in entries if (not turn or entry["turn"] == turn) and (not stage or entry["stage"] == stage) and (not tool or entry["tool"] == tool) and (not kind or entry["kind"] == kind) and (not outcome or entry["outcome"] == outcome) and (not since or entry["time"] >= since) and (not until or entry["time"] <= until)]
+
+    return app
+
+
+app = create_app()
