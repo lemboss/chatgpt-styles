@@ -76,19 +76,26 @@ class DraftSnapshot:
     def progress(self, action: str, result: object, rules: object) -> object:
         return rules.progress(self._state, action, result)
 
+    def cancel(self, turn: str, rules: object) -> object:
+        return rules.cancel(self._state, turn)
+
+    def cancellation_report(self, action: str, external_id: str | None, report: object, rules: object) -> object:
+        return rules.cancellation_report(self._state, action, external_id, report)
+
 
 @final
 class ToolCall:
     """Запускает разрешённое действие с сохранённой версией входных данных."""
 
-    __slots__ = ("_frozen", "_identity", "_inputs", "_signature")
+    __slots__ = ("_frozen", "_identity", "_inputs", "_signature", "_turn")
     _identity: tuple[str, ToolName]
+    _turn: str | None
     _signature: str
     _inputs: str
     _frozen: bool
 
     def __init__(
-        self, action_id: str, tool: ToolName, input_signature: str, inputs_ref: str
+        self, action_id: str, tool: ToolName, input_signature: str, inputs_ref: str, turn_id: str | None = None
     ) -> None:
         if (
             not action_id.strip()
@@ -100,6 +107,7 @@ class ToolCall:
         self._identity = (action_id, tool)
         self._signature = input_signature
         self._inputs = inputs_ref
+        self._turn = turn_id
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -109,7 +117,7 @@ class ToolCall:
 
     async def start(self, gateway: object) -> object:
         return await self._identity[1].start(
-            gateway, self._identity[0], self._signature, self._inputs
+            gateway, self._identity[0], self._signature, self._inputs, self._turn
         )
 
 
@@ -225,4 +233,16 @@ class CreationProcess:
     ) -> Receipt:
         snapshot = await self._drafts.load(draft)
         decision = snapshot.progress(action, result, self._rules)
+        return await decision.commit(self._drafts, self._tools, draft, event)
+
+    async def cancel_turn(self, draft: str, turn: str, event: str) -> Receipt:
+        snapshot = await self._drafts.load(draft)
+        decision = snapshot.cancel(turn, self._rules)
+        return await decision.commit(self._drafts, self._tools, draft, event)
+
+    async def cancellation_report(
+        self, draft: str, event: str, action: str, external_id: str | None, report: object
+    ) -> Receipt:
+        snapshot = await self._drafts.load(draft)
+        decision = snapshot.cancellation_report(action, external_id, report, self._rules)
         return await decision.commit(self._drafts, self._tools, draft, event)

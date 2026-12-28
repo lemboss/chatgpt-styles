@@ -4,18 +4,24 @@ import asyncio
 from uuid import uuid4
 
 from workflow.demo_rules import decide, empty
-from workflow.demo_service import DemoService, MockTools, answer, grounded, linked
+from workflow.demo_service import DemoService, MockTools, grounded, linked
+from workflow.clarifications import reason
 from workflow.demo_storage import Conflict, FileDrafts
 
 
-class Dialog:
+class ReplyDialog:
+    async def generate_reply(self, state):
+        return "Из каких таблиц будем брать данные?"
+
+
+class Dialog(ReplyDialog):
     """Возвращает известное предложение вместо сетевого вызова модели."""
 
     async def interpret(self, text, state):
         return {"description": text, "facts": [{"kind": "table", "table": "orders", "name": "", "value": ""}], "intent": ""}
 
 
-class FlakyDialog:
+class FlakyDialog(ReplyDialog):
     """Сначала возвращает ошибку, затем распознаёт то же сообщение."""
 
     def __init__(self):
@@ -63,7 +69,7 @@ def facts():
 async def ready(service, identifier, name):
     for _ in range(100):
         saved = await service.snapshot(identifier)
-        if saved["state"][name]:
+        if saved["state"][name] and not any(turn["status"] == "active" for turn in saved["state"]["turns"].values()):
             return saved
         await asyncio.sleep(0.02)
     raise AssertionError(f"{name} cannot become ready")
@@ -72,7 +78,7 @@ async def ready(service, identifier, name):
 async def changed(service, identifier, previous):
     for _ in range(100):
         saved = await service.snapshot(identifier)
-        if saved["state"]["prototype"] and saved["state"]["prototype"]["id"] != previous:
+        if saved["state"]["prototype"] and saved["state"]["prototype"]["id"] != previous and not any(turn["status"] == "active" for turn in saved["state"]["turns"].values()):
             return saved
         await asyncio.sleep(0.02)
     raise AssertionError("prototype cannot change")
@@ -97,7 +103,7 @@ class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
             await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
             await service.interpret(draft["id"], "turn-8")
             saved = await service.snapshot(draft["id"])
-            self.assertEqual((saved["state"]["tables"], saved["state"]["question"]), ({}, "Назовите хотя бы одну исходную таблицу"))
+            self.assertEqual((saved["state"]["tables"], saved["state"]["question"]), ({}, "Из каких таблиц будем брать данные?"))
 
     async def test_missing_source_answer_explains_next_step(self):
         with tempfile.TemporaryDirectory() as path:
@@ -106,7 +112,8 @@ class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
             await service.receive(draft["id"], "turn-8", 0, "Витрина транзакций и платежей")
             await service.interpret(draft["id"], "turn-8")
             saved = await service.snapshot(draft["id"])
-            self.assertIn("Название витрины", saved["state"]["messages"][-1]["text"])
+            self.assertEqual(saved["state"]["messages"][-1]["text"], "Из каких таблиц будем брать данные?")
+            self.assertEqual(saved["state"]["clarification"]["reasons"], [reason("MISSING_TABLE")])
 
     async def test_first_message_cannot_become_target_name(self):
         with tempfile.TemporaryDirectory() as path:
@@ -144,7 +151,7 @@ class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
                 {"kind": "subscription", "table": "orders", "name": "", "value": "orders_feed"},
             ]
             await service.command(draft["id"], "turn-8", 0, {"description": "Витрина заказов", "facts": facts})
-            saved = await service.snapshot(draft["id"])
+            saved = await ready(service, draft["id"], "question")
             self.assertEqual(saved["state"]["messages"][-1]["sources"]["orders"]["schema"], "sales")
 
 
@@ -156,7 +163,7 @@ class DemoAnswerTest(unittest.IsolatedAsyncioTestCase):
         state["messages"].append({"id": "turn-8", "role": "user", "text": "Заказы", "status": "done"})
         state["progress"].append({"stage": "sources", "text": "Укажите схему таблицы orders"})
         document = {"state": state, "events": [{"type": "question", "data": {"text": "Укажите схему таблицы orders", "turn": "turn-8"}}]}
-        self.assertEqual(linked(document)["state"]["progress"][-1], {"stage": "sources", "text": "Уточняю схему таблицы orders", "turn": "turn-8"})
+        self.assertEqual(linked(document)["state"]["progress"][-1], {"stage": "sources", "text": "Уточняю сведения", "turn": "turn-8"})
 
     def test_unrelated_question_cannot_replace_saved_description(self):
         state = empty("draft-7")
@@ -180,12 +187,13 @@ class DemoAnswerTest(unittest.IsolatedAsyncioTestCase):
         proposal = grounded({"facts": [{"kind": "schema", "table": "transactions", "name": "", "value": "default"}]}, "Что значит уточните?", state)
         self.assertEqual(proposal["facts"], [])
 
-    def test_key_question_also_names_remaining_subscription(self):
+    def test_grounding_uses_reason_not_wording_for_table_response(self):
         state = empty("draft-7")
         state["task"] = "Витрина"
-        state["tables"]["transactions"] = {"schema": "default", "subscription": "", "attributes": {"id": "BIGINT"}, "keys": [], "partition": "нет", "relations": {}}
-        state["question"] = "Укажите ключ таблицы transactions"
-        self.assertIn("подписки таблицы transactions", answer(state))
+        state["question"] = "Откуда возьмём данные?"
+        state["clarification"] = {"turn": "previous", "reasons": [reason("MISSING_TABLE")]}
+        proposed = {"facts": [{"kind": "table", "table": "transactions", "name": "", "value": ""}]}
+        self.assertEqual(grounded(proposed, "transactions", state)["facts"], proposed["facts"])
 
 
 class DemoFlowTest(unittest.IsolatedAsyncioTestCase):
@@ -223,7 +231,7 @@ class DemoFlowTest(unittest.IsolatedAsyncioTestCase):
             await service.recover()
             for _ in range(100):
                 saved = await service.snapshot("draft-7")
-                if saved["state"]["profile"]:
+                if saved["state"]["profile"] and saved["state"]["question"]:
                     break
                 await asyncio.sleep(0.02)
             self.assertEqual(saved["state"]["profile"]["id"], decision["action"]["id"])
@@ -246,7 +254,7 @@ class DemoFlowTest(unittest.IsolatedAsyncioTestCase):
             await service.receive(draft["id"], "turn-8", 0, "Витрина платежей")
             await service.interpret(draft["id"], "turn-8")
             saved = await service.snapshot(draft["id"])
-            self.assertIn("ключ GigaChat", saved["state"]["question"])
+            self.assertIn("ключ GigaChat", saved["state"]["messages"][-1]["text"])
 
     async def test_model_failure_explains_itself_in_chat(self):
         with tempfile.TemporaryDirectory() as path:

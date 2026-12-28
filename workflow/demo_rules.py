@@ -5,6 +5,9 @@ from hashlib import sha256
 from json import dumps
 from uuid import uuid4
 
+from workflow.clarifications import activity, gaps, reason
+from workflow.turns import busy_resource
+
 
 ACTIONS = {"profiling": "Профилирую источники", "prototype": "Создаю алгоритм витрины", "physical": "Формирую физическую модель", "assembly": "Собираю витрину"}
 RESULTS = {"profiling": "Получен отчёт профилирования", "prototype": "Получен алгоритм витрины", "physical": "Готова физическая модель", "assembly": "Витрина собрана"}
@@ -16,8 +19,8 @@ def empty(identifier):
         "tables": {}, "confirmed": False, "depth": 1, "target": "",
         "profile": None, "profile_accepted": False, "prototype": None,
         "algorithm_accepted": False, "physical": None, "result": None,
-        "revision": "", "pending": None, "question": "Опишите задачу и источники витрины",
-        "messages": [], "progress": [], "activity": "",
+        "revision": "", "pending": None, "question": "", "clarification": None,
+        "messages": [], "progress": [], "activity": "", "turns": {}, "actions": {},
     }
 
 
@@ -30,75 +33,6 @@ def signature(state, stage):
         "assembly": {"physical": state["physical"], "target": state["target"]},
     }
     return sha256(dumps(values[stage], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
-def gaps(state):
-    questions = []
-    if not state["task"].strip():
-        questions.append("Опишите, какую витрину нужно создать")
-    if not state["tables"]:
-        questions.append("Назовите хотя бы одну исходную таблицу")
-    for name, table in state["tables"].items():
-        questions.extend(table_gaps(name, table, state["tables"]))
-    return questions
-
-
-def table_gaps(name, table, tables):
-    questions = []
-    if not table["schema"]:
-        questions.append(f"Укажите схему таблицы {name}")
-    if not table["attributes"]:
-        questions.append(f"Укажите атрибуты и их типы для таблицы {name}")
-    if not table["keys"]:
-        questions.append(f"Укажите ключ таблицы {name}")
-    if any(key not in table["attributes"] for key in table["keys"]):
-        questions.append(f"Укажите атрибуты для ключей таблицы {name}")
-    if not table["partition"]:
-        questions.append(f"Укажите партицию таблицы {name} или явно ответьте «нет»")
-    if not table["subscription"]:
-        questions.append(f"Укажите название подписки таблицы {name}")
-    return questions + relation_gaps(name, table, tables)
-
-
-def relation_gaps(name, table, tables):
-    questions = []
-    if len(tables) > 1 and not table["relations"]:
-        questions.append(f"Укажите связь таблицы {name} с другой выбранной таблицей")
-    if any(target not in tables for target in table["relations"]):
-        questions.append(f"Уточните связь таблицы {name} с выбранными таблицами")
-    return questions
-
-
-def missing(state):
-    questions = gaps(state)
-    return questions[0] if questions else ""
-
-
-def position(state):
-    if state["phase"] != "sources" or not state["tables"] or state["question"] != missing(state):
-        return None
-    tables = state["tables"]
-    questions = ["Опишите, какую витрину нужно создать", "Назовите хотя бы одну исходную таблицу"]
-    for name, table in tables.items():
-        questions.extend((f"Укажите схему таблицы {name}", f"Укажите атрибуты и их типы для таблицы {name}", f"Укажите ключ таблицы {name}"))
-        if any(key not in table["attributes"] for key in table["keys"]):
-            questions.append(f"Укажите атрибуты для ключей таблицы {name}")
-        questions.extend((f"Укажите партицию таблицы {name} или явно ответьте «нет»", f"Укажите название подписки таблицы {name}"))
-        if len(tables) > 1:
-            questions.append(f"Укажите связь таблицы {name} с другой выбранной таблицей")
-        if any(target not in tables for target in table["relations"]):
-            questions.append(f"Уточните связь таблицы {name} с выбранными таблицами")
-    return {"current": questions.index(state["question"]) + 1, "total": len(questions)}
-
-
-def activity(question, stage):
-    if stage == "sources":
-        if question.startswith("Укажите "):
-            return "Уточняю " + question.removeprefix("Укажите ").split(" или явно", 1)[0]
-        if question == "Проверьте и подтвердите сведения об источниках":
-            return "Сверяю сведения об источниках"
-        return "Проверяю сведения об источниках"
-    return {"profiling": "Показываю отчёт профилирования", "prototype": "Показываю алгоритм витрины", "assembly": "Уточняю имя целевой таблицы"}[stage]
 
 
 def rejection(state, code):
@@ -163,6 +97,7 @@ def upsert_fact(table, kind, item, value):
 def start(state, stage, events, turn):
     state["phase"] = stage
     state["question"] = ""
+    state["clarification"] = None
     state["activity"] = ACTIONS[stage]
     state["pending"] = {"id": str(uuid4()), "stage": stage, "signature": signature(state, stage), "turn": turn}
     events.append({"type": "stage", "data": {"stage": stage}})
@@ -244,7 +179,7 @@ def rename(state, proposal, events):
 def accept(state, proposal, events):
     intent = proposal.get("intent", "")
     if intent == "confirm_sources":
-        if missing(state):
+        if gaps(state):
             return "SOURCES_INCOMPLETE"
         state["confirmed"] = True
     if intent == "continue_profile":
@@ -260,13 +195,14 @@ def accept(state, proposal, events):
     return ""
 
 
-def ask(state, question, phase, events, turn):
+def ask(state, reasons, phase, events, turn, code="WAITING_USER"):
     state["phase"] = phase
-    state["question"] = question
-    state["activity"] = activity(question, phase)
-    events.append({"type": "question", "data": {"text": question, "turn": turn}})
+    state["question"] = ""
+    state["clarification"] = {"turn": turn, "reasons": reasons}
+    events.append({"type": "clarification_required", "data": {"turn": turn, "reasons": reasons}})
+    state["activity"] = activity(reasons, phase)
     state["progress"].append({"turn": turn, "stage": phase, "text": state["activity"]})
-    return {"state": state, "code": "WAITING_USER", "events": events, "action": None}
+    return {"state": state, "code": code, "events": events, "action": None}
 
 
 def job(state, stage, events, turn):
@@ -277,10 +213,14 @@ def build(state, events, turn):
     if not state["physical"]:
         return job(state, "physical", events, turn)
     if not state["target"]:
-        return ask(state, "Укажите имя целевой таблицы", "assembly", events, turn)
+        return ask(state, [reason("MISSING_TARGET")], "assembly", events, turn)
     if not state["result"]:
+        if busy_resource(state, state["target"]):
+            return ask(state, [reason("ASSEMBLY_CANCELLATION_PENDING")], "assembly", events, turn)
         return job(state, "assembly", events, turn)
     state["phase"] = "complete"
+    state["clarification"] = None
+    state["question"] = ""
     state["activity"] = "Показываю готовую витрину"
     return {"state": state, "code": "COMPLETE", "events": events, "action": None}
 
@@ -288,17 +228,17 @@ def build(state, events, turn):
 def proceed(state, events, turn):
     if state["pending"]:
         return {"state": state, "code": "WAITING_JOB", "events": events, "action": None}
-    question = missing(state)
-    if question or not state["confirmed"]:
-        return ask(state, question or "Проверьте и подтвердите сведения об источниках", "sources", events, turn)
+    missing = gaps(state)
+    if missing or not state["confirmed"]:
+        return ask(state, missing or [reason("CONFIRM_SOURCES")], "sources", events, turn)
     if not state["profile"]:
         return job(state, "profiling", events, turn)
     if not state["profile_accepted"]:
-        return ask(state, "Отчёт профилирования готов. Продолжить или исправить источники?", "profiling", events, turn)
+        return ask(state, [reason("REVIEW_PROFILE")], "profiling", events, turn)
     if not state["prototype"]:
         return job(state, "prototype", events, turn)
     if not state["algorithm_accepted"]:
-        return ask(state, "Алгоритм готов. Принять его или предложить правку?", "prototype", events, turn)
+        return ask(state, [reason("REVIEW_ALGORITHM")], "prototype", events, turn)
     return build(state, events, turn)
 
 
@@ -312,11 +252,9 @@ def mutate(state, source, proposal, events):
     return accept(state, proposal, events)
 
 
-def clarify(state, turn):
-    state["question"] = "Уточните неоднозначные сведения в сообщении"
-    state["activity"] = "Уточняю сведения об источниках"
-    state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-    return {"state": state, "code": "AMBIGUOUS", "events": [{"type": "question", "data": {"text": state["question"], "turn": turn}}], "action": None}
+def clarify(state, turn, code, detail=""):
+    return ask(state, [reason(code, detail=detail)], state["phase"], [], turn,
+               "AMBIGUOUS" if code == "AMBIGUOUS_INPUT" else code)
 
 
 def validate(state, proposal):
@@ -330,7 +268,7 @@ def decide(source, proposal, turn):
     if not state["target"]:
         state["title"] = "Новая витрина"
     if str(proposal.get("uncertainty", "")).strip():
-        return clarify(state, turn)
+        return clarify(state, turn, "AMBIGUOUS_INPUT", proposal["uncertainty"])
     facts = proposal.get("facts", [])
     error = validate(state, proposal)
     if error:
@@ -350,7 +288,8 @@ def decide(source, proposal, turn):
 def complete(source, action, result):
     state = deepcopy(source)
     pending = state["pending"]
-    if not pending or pending["id"] != action["id"] or pending["signature"] != signature(state, pending["stage"]):
+    if (not pending or pending["id"] != action["id"] or pending["signature"] != signature(state, pending["stage"])
+            or result.get("input_signature", action["signature"]) != pending["signature"]):
         return rejection(source, "STALE_JOB")
     stage = pending["stage"]
     state["pending"] = None

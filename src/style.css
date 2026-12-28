@@ -174,7 +174,6 @@ button { cursor: pointer; }
 .result-card { margin: 0 0 18px; padding: 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--composer-surface); }
 .result-card h2 { margin: 0 0 10px; font-size: 15px; }
 .result-card p { margin: 0 0 10px; }
-.question-position { margin: 0 0 2px; color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.4; }
 .result-card pre { max-height: 240px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .progress-section, .sources-section { margin: 0 0 18px; }
 .disclosure-toggle { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 0; border: 0; background: transparent; color: var(--muted); font-size: 14px; font-weight: 500; text-align: left; }
@@ -241,3 +240,6 @@ button { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+.stop-symbol { display: block; width: 12px; height: 12px; border-radius: 2px; background: currentColor; }
+.cancellation-status { display: grid; gap: 4px; color: var(--muted); font-size: 13px; margin: 8px 0; }

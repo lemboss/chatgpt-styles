@@ -15,6 +15,9 @@ const error = ref('')
 const sending = ref(false)
 const waiting = ref('')
 const waitingVersion = ref(0)
+const acceptedTurn = ref('')
+const stopping = ref('')
+const cancellationIds = new Map()
 const progressOpen = ref({})
 const sourcesOpen = ref({})
 const sidebarOpen = ref(false)
@@ -24,14 +27,31 @@ const messages = computed(() => state.value?.messages ?? [])
 const progress = computed(() => (state.value?.progress ?? []).filter(item => item.turn))
 const activity = computed(() => {
   if (state.value?.activity) return state.value.activity
-  if (state.value?.phase === 'sources' && state.value?.question?.startsWith('Укажите ')) return `Уточняю ${state.value.question.slice(8).split(' или явно')[0]}`
   return ({ sources: 'Проверяю сведения об источниках', profiling: 'Профилирую источники', prototype: 'Создаю алгоритм витрины', physical: 'Формирую физическую модель', assembly: 'Собираю витрину', complete: 'Показываю готовую витрину' })[state.value?.phase] || 'Работаю над витриной'
 })
 const hasContent = computed(() => messages.value.length > 0 || progress.value.length > 0 || Boolean(Object.keys(state.value?.tables ?? {}).length))
 const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
-const locked = computed(() => sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(state.value?.pending))
-const keyTable = computed(() => state.value?.question?.match(/^Укажите ключ таблицы (.+)$/)?.[1] || '')
-const subscriptionTable = computed(() => state.value?.question?.match(/^Укажите название подписки таблицы (.+)$/)?.[1] || '')
+const activeTurn = computed(() => {
+  const turns = state.value?.turns
+  if (turns) {
+    const active = Object.values(turns).find(turn => turn.status === 'active')
+    if (active) return active.id
+    if (acceptedTurn.value && !turns[acceptedTurn.value]) return acceptedTurn.value
+    return ''
+  }
+  return state.value?.pending?.turn || messages.value.find(message => message.role === 'user' && message.status === 'pending')?.id || acceptedTurn.value
+})
+const stoppingCurrent = computed(() => Boolean(activeTurn.value) && stopping.value === `${current.value}/${activeTurn.value}`)
+const locked = computed(() => sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(activeTurn.value))
+const clarification = computed(() => state.value?.clarification)
+const reasons = computed(() => clarification.value?.reasons ?? [])
+const lastUser = computed(() => messages.value.findLast(message => message.role === 'user'))
+const requires = code => reasons.value.some(reason => reason.code === code)
+const keyTable = computed(() => reasons.value.find(reason => reason.code === 'MISSING_KEY')?.table || '')
+const subscriptionTable = computed(() => reasons.value.find(reason => reason.code === 'MISSING_SUBSCRIPTION')?.table || '')
+const currentQuestion = message => message.id === messages.value.at(-1)?.id && Boolean(state.value?.question)
+  && !message.technical && (message.turn === clarification.value?.turn || !message.turn)
+
 const keyOptions = computed(() => Object.keys(state.value?.tables?.[keyTable.value]?.attributes ?? {}).sort((left, right) => {
   const rank = name => /^id$/i.test(name) ? 0 : /(?:^|_)id$|Id$|Key$|^key$/i.test(name) ? 1 : 2
   return rank(left) - rank(right)
@@ -43,14 +63,26 @@ function actions(message) {
   return progress.value.filter(item => item.turn === message.id)
 }
 
+function cancellationActions(message) {
+  return Object.values(state.value?.actions ?? {}).filter(item => item.turn === message.id && ['cancel_requested', 'cancelled', 'cancel_unconfirmed', 'finished_after_interrupt'].includes(item.status))
+}
+
+function cancellationLabel(item) {
+  if (['model', 'reply'].includes(item.kind)) {
+    return ({ cancel_requested: 'Прерываем генерацию', cancelled: 'Генерация остановлена', cancel_unconfirmed: 'Остановка генерации у провайдера не подтверждена', finished_after_interrupt: 'Запоздалый ответ отклонён' })[item.status]
+  }
+  return ({ cancel_requested: 'Отменяем задание', cancelled: 'Задание остановлено', cancel_unconfirmed: 'Не удалось подтвердить остановку задания', finished_after_interrupt: 'Задание завершилось после прерывания; результат отклонён' })[item.status]
+}
+
 function action(message) {
+  if (state.value?.turns?.[message.id]?.status === 'interrupted' || message.status === 'interrupted') return 'Ответ прерван'
   return message.status === 'pending' || state.value?.pending?.turn === message.id ? activity.value : actions(message).at(-1)?.text || activity.value
 }
 
 function sources(message) {
   if (message.role !== 'assistant') return null
   if (message.sources) return message.sources
-  if (message.id === messages.value.at(-1)?.id && state.value?.question === 'Проверьте и подтвердите сведения об источниках') return state.value.tables
+  if (currentQuestion(message) && requires('CONFIRM_SOURCES')) return state.value.tables
   return null
 }
 
@@ -65,8 +97,10 @@ function update(event) {
   if (event.version < version.value) return
   version.value = event.version
   state.value = event.data.state
-  if (waiting.value && messages.value.some(message => message.id === waiting.value && ['done', 'error'].includes(message.status))) waiting.value = ''
+  if (waiting.value && messages.value.some(message => message.id === waiting.value && ['done', 'error', 'interrupted'].includes(message.status))) waiting.value = ''
   if (waitingVersion.value && version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
+  if (acceptedTurn.value && state.value?.turns?.[acceptedTurn.value]) acceptedTurn.value = ''
+  if (stopping.value && stopping.value !== `${current.value}/${activeTurn.value}`) stopping.value = ''
   const item = selected.value
   if (item && state.value) {
     item.title = state.value.title || item.title
@@ -86,22 +120,26 @@ function open(id) {
   sidebarOpen.value = false
   waiting.value = ''
   waitingVersion.value = 0
+  acceptedTurn.value = ''
+  stopping.value = ''
   error.value = ''
   key.value = ''
   subscription.value = ''
   if (!id) return
-  stream = new EventSource(`/api/drafts/${id}/events`)
-  stream.onmessage = message => {
+  const connection = new EventSource(`/api/drafts/${id}/events`)
+  stream = connection
+  connection.onmessage = message => {
+    if (stream !== connection || current.value !== id) return
     try { update(JSON.parse(message.data)) } catch { error.value = 'Не удалось прочитать событие сервера' }
   }
-  stream.onerror = () => { error.value = 'Соединение прервано. Восстанавливаем его' }
-  stream.onopen = () => { error.value = '' }
+  connection.onerror = () => { if (stream === connection && current.value === id) error.value = 'Соединение прервано. Восстанавливаем его' }
+  connection.onopen = () => { if (stream === connection && current.value === id) error.value = '' }
 }
 
-async function request(path, body) {
+async function request(path, body, refresh = true) {
   const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   if (!response.ok) {
-    if (response.status === 409) open(current.value)
+    if (response.status === 409 && refresh) open(current.value)
     throw new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : 'Не удалось сохранить действие')
   }
   return response.json()
@@ -120,7 +158,10 @@ async function send() {
     }
     const id = crypto.randomUUID()
     waiting.value = id
-    const receipt = await request(`/api/drafts/${current.value}/messages`, { event_id: id, expected_version: version.value, text })
+    const draftId = current.value
+    const receipt = await request(`/api/drafts/${draftId}/messages`, { event_id: id, expected_version: version.value, text })
+    if (current.value !== draftId) return
+    if (!state.value?.turns?.[id]) acceptedTurn.value = id
     waitingVersion.value = receipt.version
     if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
     draft.value = ''
@@ -138,7 +179,13 @@ async function retry(message) {
   waiting.value = message.id
   error.value = ''
   try {
-    await request(`/api/drafts/${current.value}/messages`, { event_id: message.id, expected_version: version.value, text: message.text })
+    if (message.retry_reply) {
+      const receipt = await request(`/api/drafts/${current.value}/turns/${encodeURIComponent(message.id)}/retry-reply`, { event_id: crypto.randomUUID(), expected_version: version.value })
+      waitingVersion.value = receipt.version
+      if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
+    } else {
+      await request(`/api/drafts/${current.value}/messages`, { event_id: message.id, expected_version: version.value, text: message.text })
+    }
   } catch (failure) {
     waiting.value = ''
     error.value = failure.message
@@ -152,13 +199,37 @@ async function command(proposal) {
   sending.value = true
   error.value = ''
   try {
-    const receipt = await request(`/api/drafts/${current.value}/commands`, { event_id: crypto.randomUUID(), expected_version: version.value, proposal })
+    const id = crypto.randomUUID()
+    const draftId = current.value
+    const receipt = await request(`/api/drafts/${draftId}/commands`, { event_id: id, expected_version: version.value, proposal })
+    if (current.value !== draftId) return
+    if (!state.value?.turns?.[id]) acceptedTurn.value = id
     waitingVersion.value = receipt.version
     if (version.value >= waitingVersion.value) waitingVersion.value = 0
   } catch (failure) {
     error.value = failure.message
   } finally {
     sending.value = false
+  }
+}
+
+async function stop() {
+  const draftId = current.value
+  const turn = activeTurn.value
+  if (!draftId || !turn || stoppingCurrent.value) return
+  const token = `${draftId}/${turn}`
+  const event = cancellationIds.get(token) || crypto.randomUUID()
+  cancellationIds.set(token, event)
+  stopping.value = token
+  error.value = ''
+  try {
+    await request(`/api/drafts/${draftId}/turns/${encodeURIComponent(turn)}/cancel`, { event_id: event }, false)
+    // Квитанция не является подтверждением остановки — ожидаем снимок/SSE.
+  } catch (failure) {
+    if (current.value === draftId && stopping.value === token) {
+      stopping.value = ''
+      if (activeTurn.value === turn) error.value = failure.message
+    }
   }
 }
 
@@ -229,16 +300,15 @@ onBeforeUnmount(() => stream?.close())
         <div v-else :key="current" ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
           <div class="message-column">
             <article v-for="message in messages" :key="message.id" class="message" :class="`message--${message.role}`" :data-testid="`${message.role}-message`">
-              <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}<button v-if="message.status === 'error'" type="button" class="retry-button" :disabled="locked" @click="retry(message)">Повторить разбор</button></div>
+              <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}<button v-if="message.status === 'error' && (!message.retry_reply || (clarification?.turn === message.id && lastUser?.id === message.id))" type="button" class="retry-button" :disabled="locked" @click="retry(message)">{{ message.retry_reply ? 'Повторить генерацию' : 'Повторить разбор' }}</button></div>
               <div v-else class="assistant-turn">
-                <p v-if="message.id === messages.at(-1)?.id && state?.question_position" class="question-position" data-testid="question-position">Вопрос {{ state.question_position.current }} из {{ state.question_position.total }}</p>
                 <div class="assistant-message">{{ message.text }}</div>
-                <section v-if="message.id === messages.at(-1)?.id && keyTable" class="question-panel" aria-label="Выбор ключа">
+                <section v-if="currentQuestion(message) && keyTable" class="question-panel" aria-label="Выбор ключа">
                   <p class="question-help">Выберите поле таблицы {{ keyTable }}. Для составного ключа введите поля через запятую.</p>
                   <div class="question-options" role="group" aria-label="Возможные ключи"><button v-for="(name, index) in keyOptions" :key="name" type="button" class="question-option" :data-testid="index === 0 ? 'key-suggestion' : undefined" :disabled="locked" @click="saveKey(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
                   <div class="question-custom"><input v-model="key" aria-label="Поля ключа" placeholder="Другой ответ"><button type="button" class="question-submit" :disabled="locked || !key.trim()" @click="saveKey(key)">Отправить</button></div>
                 </section>
-                <section v-if="message.id === messages.at(-1)?.id && subscriptionTable" class="question-panel" aria-label="Выбор подписки">
+                <section v-if="currentQuestion(message) && subscriptionTable" class="question-panel" aria-label="Выбор подписки">
                   <p class="question-help">Варианты для {{ subscriptionTable }} — предположения. Проверьте название перед выбором.</p>
                   <div class="question-options" role="group" aria-label="Возможные названия подписки"><button v-for="name in subscriptionOptions" :key="name" type="button" class="question-option" :disabled="locked" @click="saveSubscription(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
                   <div class="question-custom"><input v-model="subscription" aria-label="Название подписки" placeholder="Другой ответ"><button type="button" class="question-submit" data-testid="subscription-save" :disabled="locked || !subscription.trim()" @click="saveSubscription(subscription)">Отправить</button></div>
@@ -254,9 +324,14 @@ onBeforeUnmount(() => stream?.close())
                       <p v-if="Object.keys(table.relations).length">Связи: {{ Object.entries(table.relations).map(([name, condition]) => `${name}: ${condition}`).join('; ') }}</p>
                     </div>
                   </div>
-                  <button v-if="message.id === messages.at(-1)?.id && !state.confirmed && state.question === 'Проверьте и подтвердите сведения об источниках'" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
+                  <button v-if="currentQuestion(message) && !state.confirmed && requires('CONFIRM_SOURCES')" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
                 </section>
               </div>
+              <div v-if="message.role === 'user' && (message.status === 'interrupted' || state?.turns?.[message.id]?.status === 'interrupted')" class="cancellation-status" data-testid="interrupted-turn">
+                <span>Ответ прерван</span>
+                <span v-for="item in cancellationActions(message)" :key="item.id" data-testid="cancel-outcome">{{ cancellationLabel(item) }}</span>
+              </div>
+              <p v-if="message.role === 'assistant' && message.status === 'interrupted'" class="cancellation-status">Ответ прерван</p>
               <section v-if="message.role === 'user' && actions(message).length" class="progress-section" :aria-label="action(message)">
                 <button type="button" class="disclosure-toggle progress-toggle" data-testid="progress-toggle" :aria-expanded="Boolean(progressOpen[message.id])" :aria-controls="`progress-${message.id}`" @click="progressOpen[message.id] = !progressOpen[message.id]"><span>{{ action(message) }}</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
                 <ol :id="`progress-${message.id}`" class="progress-steps" data-testid="progress-body" :hidden="!progressOpen[message.id]"><li v-for="(item, index) in actions(message)" :key="index">{{ item.text }}</li></ol>
@@ -284,9 +359,11 @@ onBeforeUnmount(() => stream?.close())
         </div>
         <div class="composer-area">
           <p v-if="error" class="error-message" role="alert">{{ error }}</p>
+          <p v-if="stoppingCurrent" class="cancellation-status" role="status">Останавливаем…</p>
           <form class="composer" @submit.prevent="send">
             <textarea v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="2" @keydown.enter.exact.prevent="send"></textarea>
-            <button class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="!draft.trim() || locked">↑</button>
+            <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
+            <button v-else class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="!draft.trim() || locked">↑</button>
           </form>
           <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>
         </div>

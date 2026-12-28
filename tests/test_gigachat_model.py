@@ -58,3 +58,20 @@ class GigaChatDialogTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"GIGACODE_AUTH_KEY": "test-key"}):
             with self.assertRaises(ValidationError):
                 await GigaChatDialog("GigaChat-3-Lightning", client).interpret("Витрина", empty("draft-7"))
+
+    async def test_generates_free_text_from_clarification(self):
+        client = Client(json.dumps({"text": "Подскажите, откуда будем брать данные?"}))
+        state = empty("draft-7")
+        state["clarification"] = {"turn": "turn", "reasons": [{"code": "MISSING_TABLE"}]}
+        with patch.dict(os.environ, {"GIGACODE_AUTH_KEY": "test-key"}):
+            result = await GigaChatDialog("GigaChat-3-Lightning", client).generate_reply(state)
+        self.assertEqual(result, "Подскажите, откуда будем брать данные?")
+        self.assertIn("MISSING_TABLE", client.payload["messages"][1]["content"])
+
+    async def test_empty_reply_is_rejected(self):
+        client = Client('{"text": "   "}')
+        state = empty("draft-7")
+        state["clarification"] = {"turn": "turn", "reasons": [{"code": "MISSING_TABLE"}]}
+        with patch.dict(os.environ, {"GIGACODE_AUTH_KEY": "test-key"}):
+            with self.assertRaises(ValidationError):
+                await GigaChatDialog("GigaChat-3-Lightning", client).generate_reply(state)

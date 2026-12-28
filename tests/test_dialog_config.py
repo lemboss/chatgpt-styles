@@ -28,3 +28,10 @@ class DialogConfigTest(unittest.TestCase):
             path.write_text("dialog_class: workflow.missing.Dialog\n")
             with self.assertRaisesRegex(ValueError, "Cannot load dialog class"):
                 dialog(path)
+
+    def test_config_rejects_adapter_without_reply_method(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("dialog_class: workflow.demo_service.MockTools\n")
+            with self.assertRaisesRegex(ValueError, "interpret and generate_reply"):
+                dialog(path)

@@ -8,7 +8,7 @@ from typing import final
 
 from gigachat import GigaChat
 
-from workflow.demo_model import Proposal, prompt, structured
+from workflow.demo_model import Proposal, Reply, prompt, reply_prompt, structured
 
 
 @final
@@ -25,14 +25,17 @@ class GigaChatDialog:
         proposal = structured(text)
         if proposal is not None:
             return proposal
+        return await self._request(*prompt(text, state), Proposal)
+
+    async def generate_reply(self, state):
+        result = await self._request(*reply_prompt(state), Reply)
+        return result["text"]
+
+    async def _request(self, instructions, content, response_type):
         credentials = os.getenv("GIGACODE_AUTH_KEY")
         if not credentials:
             raise RuntimeError("GigaChat authorization key is missing")
-        instructions, content = prompt(text, state)
-        return await self._request(credentials, instructions, content)
-
-    async def _request(self, credentials, instructions, content):
-        schema = Proposal.model_json_schema()
+        schema = response_type.model_json_schema()
         async with self._factory(
             credentials=credentials,
             scope="GIGACHAT_API_PERS",
@@ -48,4 +51,4 @@ class GigaChatDialog:
                     {"role": "user", "content": content},
                 ],
             }), 45)
-        return Proposal.model_validate_json(response.choices[0].message.content).model_dump()
+        return response_type.model_validate_json(response.choices[0].message.content).model_dump()

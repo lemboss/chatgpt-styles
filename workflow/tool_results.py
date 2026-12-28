@@ -35,8 +35,10 @@ class ToolName:
         return self._name == name
 
     async def start(
-        self, gateway: object, action: str, signature: str, inputs: str
+        self, gateway: object, action: str, signature: str, inputs: str, turn: str | None = None
     ) -> object:
+        if turn is not None:
+            return await gateway.start(action, self._name, signature, inputs, turn_id=turn)
         return await gateway.start(action, self._name, signature, inputs)
 
 

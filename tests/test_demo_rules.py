@@ -1,6 +1,7 @@
 import unittest
 
-from workflow.demo_rules import complete, decide, empty, gaps, position
+from workflow.clarifications import gaps, reason
+from workflow.demo_rules import complete, decide, empty
 
 
 class DemoRulesTest(unittest.TestCase):
@@ -92,33 +93,28 @@ class DemoTransitionTest(unittest.TestCase):
 
 
 class DemoQuestionTest(unittest.TestCase):
-    """Проверяет порядок и нумерацию уточняющих вопросов."""
+    """Проверяет причины уточнений, не зависящие от текста модели."""
 
-    def test_key_question_shows_its_place_among_source_questions(self):
-        state = empty("draft-7")
-        state["task"] = "Витрина заказов"
-        state["tables"]["orders"] = {"schema": "sales", "subscription": "", "attributes": {"id": "bigint"}, "keys": [], "partition": "", "relations": {}}
-        state["question"] = "Укажите ключ таблицы orders"
-        self.assertEqual(position(state), {"current": 5, "total": 7})
-
-    def test_early_partition_answer_cannot_renumber_key_question(self):
-        state = empty("draft-7")
-        state["task"] = "Витрина заказов"
-        state["tables"]["orders"] = {"schema": "sales", "subscription": "", "attributes": {"id": "bigint"}, "keys": [], "partition": "нет", "relations": {}}
-        state["question"] = "Укажите ключ таблицы orders"
-        self.assertEqual(position(state), {"current": 5, "total": 7})
-
-    def test_source_question_count_includes_each_known_table(self):
-        state = empty("draft-7")
-        state["task"] = "Витрина заказов"
-        state["tables"]["orders"] = {"schema": "sales", "subscription": "feed", "attributes": {"id": "bigint"}, "keys": ["id"], "partition": "нет", "relations": {"payments": "id"}}
-        state["tables"]["payments"] = {"schema": "sales", "subscription": "", "attributes": {"id": "bigint"}, "keys": ["id"], "partition": "нет", "relations": {"orders": "id"}}
-        state["question"] = "Укажите название подписки таблицы payments"
-        self.assertEqual(position(state), {"current": 13, "total": 14})
-
-    def test_source_questions_follow_table_order(self):
+    def test_multiple_missing_values_are_returned_together(self):
         state = empty("draft-7")
         state["task"] = "Витрина"
         state["tables"]["orders"] = {"schema": "sales", "subscription": "", "attributes": {"id": "bigint"}, "keys": [], "partition": "нет", "relations": {}}
         state["tables"]["payments"] = {"schema": "", "subscription": "feed", "attributes": {"id": "bigint"}, "keys": ["id"], "partition": "нет", "relations": {"orders": "id"}}
-        self.assertEqual(gaps(state), ["Укажите ключ таблицы orders", "Укажите название подписки таблицы orders", "Укажите связь таблицы orders с другой выбранной таблицей", "Укажите схему таблицы payments"])
+        expected = [reason("MISSING_KEY", "orders"), reason("MISSING_SUBSCRIPTION", "orders"), reason("MISSING_RELATION", "orders"), reason("MISSING_SCHEMA", "payments")]
+        self.assertEqual(gaps(state), expected)
+        result = decide(state, {}, "turn-8")
+        self.assertEqual(result["state"]["clarification"], {"turn": "turn-8", "reasons": expected})
+        self.assertEqual(result["state"]["question"], "")
+        self.assertIsNone(result["action"])
+
+    def test_question_text_does_not_change_missing_fields(self):
+        state = empty("draft-7")
+        state["question"] = "Какую информацию добавить?"
+        first = gaps(state)
+        state["question"] = "Совершенно другая формулировка"
+        self.assertEqual(gaps(state), first)
+
+    def test_ambiguity_keeps_specific_reason_and_no_partial_facts(self):
+        result = decide(empty("draft-7"), {"uncertainty": "Неясна таблица", "description": "Не сохранять"}, "turn-8")
+        self.assertEqual(result["state"]["clarification"]["reasons"], [reason("AMBIGUOUS_INPUT", detail="Неясна таблица")])
+        self.assertEqual(result["state"]["task"], "")

@@ -1,5 +1,6 @@
 """Объекты входных событий, результатов и записей журнала."""
 
+from workflow.cancellation_events import CancelTurnRequested, OperationCancellationReported
 from workflow.incoming_events import (
     InterpretedTurn,
     Proposal,
@@ -20,9 +21,11 @@ from workflow.tool_results import (
 __all__ = (
     "ArtifactResult",
     "Candidate",
+    "CancelTurnRequested",
     "EventStamp",
     "InterpretedTurn",
     "JournalEvent",
+    "OperationCancellationReported",
     "Proposal",
     "SearchResult",
     "ToolFailed",

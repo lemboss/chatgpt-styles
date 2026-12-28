@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import final
 
+from workflow.turns import migrate
+
 
 class Conflict(Exception):
     """Сообщает о попытке заменить более новую версию черновика."""
@@ -26,6 +28,11 @@ def updated(document, expected, state, records, receipt, fingerprint, journal):
         return False
     if document["version"] != expected:
         raise Conflict("Draft version has changed")
+    if state is None:
+        if not receipt or records or journal:
+            raise ValueError("Receipt-only update cannot change state")
+        document["receipts"][receipt] = {"version": expected, "cursor": len(document["events"]), "fingerprint": fingerprint}
+        return True
     version = expected + 1
     for record in records:
         document["events"].append({"id": len(document["events"]) + 1, "version": version, "type": record["type"], "data": record["data"]})
@@ -60,6 +67,7 @@ class FileDrafts:
                 raise FormatError("Draft file is damaged") from error
         if not isinstance(document, dict) or document.get("format") != 1 or document.get("id") != identifier or not isinstance(document.get("events"), list) or not isinstance(document.get("state"), dict):
             raise FormatError("Draft format is unsupported")
+        migrate(document["state"])
         return document
 
     def _lock(self, identifier):

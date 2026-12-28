@@ -12,6 +12,9 @@ from workflow.demo_storage import FileDrafts
 class Dialog:
     """Возвращает предсказуемые сведения для проверки HTTP хода."""
 
+    async def generate_reply(self, state):
+        return "Из какой таблицы нужны данные?"
+
     async def interpret(self, text, state):
         return {"description": text, "facts": [{"kind": "table", "table": "orders", "name": "", "value": ""}], "intent": ""}
 
@@ -27,10 +30,10 @@ class DemoApiTest(unittest.IsolatedAsyncioTestCase):
                 await client.post(f"/api/drafts/{draft['id']}/messages", json={"event_id": "turn-8", "expected_version": 0, "text": "Витрина заказов"})
                 for _ in range(20):
                     saved = (await client.get(f"/api/drafts/{draft['id']}")).json()
-                    if saved["state"]["question"] == "Назовите хотя бы одну исходную таблицу":
+                    if saved["state"]["question"] == "Из какой таблицы нужны данные?":
                         break
                     await asyncio.sleep(0.01)
-                self.assertEqual(saved["state"]["question"], "Назовите хотя бы одну исходную таблицу")
+                self.assertEqual(saved["state"]["question"], "Из какой таблицы нужны данные?")
 
     async def test_reconnect_replays_event_after_last_identifier(self):
         with tempfile.TemporaryDirectory() as path:

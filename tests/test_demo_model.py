@@ -1,6 +1,6 @@
 import unittest
 
-from workflow.demo_model import OpenAIDialog, Proposal, prompt, structured
+from workflow.demo_model import OpenAIDialog, Proposal, Reply, prompt, reply_prompt, structured
 from workflow.demo_rules import empty
 
 
@@ -12,6 +12,8 @@ class Responses:
 
     async def parse(self, **arguments):
         self.input = arguments["input"]
+        if arguments["text_format"] is Reply:
+            return type("Response", (), {"output_parsed": Reply(text="Откуда берём данные?")})()
         return type("Response", (), {"output_parsed": Proposal(description="Витрина", facts=[], target="", depth=None, intent="", artifact_id="", revision="", uncertainty="")})()
 
 
@@ -44,3 +46,19 @@ class OpenAIDialogTest(unittest.IsolatedAsyncioTestCase):
         state = empty("draft-7")
         state["question"] = "Для обработки сообщения не настроен ключ GigaChat"
         self.assertNotIn("не настроен ключ GigaChat", prompt("витрина платежей", state)[1])
+
+    async def test_generate_reply_uses_reasons_and_recent_history(self):
+        responses = Responses()
+        state = empty("draft-7")
+        state["clarification"] = {"turn": "turn", "reasons": [{"code": "MISSING_TABLE"}]}
+        state["messages"].append({"role": "user", "status": "done", "text": "Мой контекст"})
+        reply = await OpenAIDialog("demo-model", Client(responses)).generate_reply(state)
+        self.assertEqual(reply, "Откуда берём данные?")
+        self.assertIn("MISSING_TABLE", str(responses.input))
+        self.assertIn("Мой контекст", str(responses.input))
+
+    def test_reply_context_excludes_technical_messages(self):
+        state = empty("draft-7")
+        state["clarification"] = {"turn": "turn", "reasons": [{"code": "MISSING_TABLE"}]}
+        state["messages"].append({"role": "assistant", "status": "completed", "technical": True, "text": "Ошибка API"})
+        self.assertNotIn("Ошибка API", reply_prompt(state)[1])
