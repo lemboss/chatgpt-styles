@@ -74,7 +74,11 @@ class DemoTransitionTest(unittest.TestCase):
         state = empty("draft-7")
         state["title"] = "Витрина заказов"
         result = decide(state, {"description": "Витрина заказов"}, "turn-8")
-        self.assertEqual(result["state"]["title"], "Новая витрина")
+        self.assertEqual(result["state"]["title"], "Витрина заказов")
+        self.assertEqual(result["state"]["target"], "")
+        renamed = decide(result["state"], {"target": "mart_orders"}, "turn-9")
+        self.assertEqual(renamed["state"]["title"], "Витрина заказов")
+        self.assertEqual(renamed["state"]["target"], "mart_orders")
 
     def test_source_question_names_agent_action(self):
         state = empty("draft-7")

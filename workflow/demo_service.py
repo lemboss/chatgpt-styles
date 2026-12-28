@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from workflow.cancellation_events import OperationCancellationReported
 from workflow.clarifications import activity, gaps, reason, requires, restore
-from workflow.demo_model import Reply, structured
+from workflow.demo_model import ChatTitle, Reply, structured
 from workflow.demo_rules import ask, complete, decide, empty, signature
 from workflow.demo_storage import Conflict
 from workflow.operation_runner import CancellationReport, OperationRunner
@@ -200,6 +200,30 @@ def operation_key(draft, action):
     return draft, action["turn"], action["id"]
 
 
+def current_version(document, expected):
+    if document["version"] == expected:
+        return True
+    if expected > document["version"]:
+        return False
+    # Параллельное название не меняет ни данные, ни допустимость команды.
+    title_events = {"title_started", "title_updated", "title_failed"}
+    revisions = {}
+    for event in document["events"]:
+        if event["version"] > expected:
+            revisions.setdefault(event["version"], set()).add(event["type"])
+    return len(revisions) == document["version"] - expected and all(
+        kinds <= title_events | {"state"} and bool(kinds & title_events)
+        for kinds in revisions.values()
+    )
+
+
+def action_allowed(state, item):
+    if item["kind"] == "title":
+        # Служебное название не удерживает основной ход в active.
+        return state["turns"].get(item["turn"], {}).get("status") in ("active", "completed", "failed")
+    return active(state, item["turn"])
+
+
 def model_context_signature(state):
     keys = ("phase", "question", "clarification", "task", "tables", "confirmed", "depth", "target",
             "profile", "profile_accepted", "prototype", "algorithm_accepted", "physical", "result", "revision")
@@ -285,10 +309,12 @@ class DemoService:
                 add_action(state, str(uuid4()), turn, "model", fingerprint)
                 state["activity"] = "Повторяю разбор сообщения"
                 return Change(state, journal=[record(identifier, turn, state["phase"], "message_retry", "saved")])
-            if document["version"] != expected or active_turn(state):
+            if not current_version(document, expected) or active_turn(state):
                 raise Conflict("Draft version has changed or another turn is active")
             begin_turn(state, turn, now())
             add_action(state, str(uuid4()), turn, "model", fingerprint)
+            if not any(message["role"] == "user" for message in state["messages"]):
+                add_action(state, str(uuid4()), turn, "title", fingerprint)
             state["messages"].append({"id": turn, "role": "user", "text": text, "status": "pending"})
             state["activity"] = "Разбираю сообщение"
             state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
@@ -300,6 +326,9 @@ class DemoService:
 
     async def schedule_message(self, identifier, turn):
         state = (await self.snapshot(identifier))["state"]
+        title = queued_action(state, turn, "title")
+        if title and action_allowed(state, title):
+            self._schedule_title(identifier, title)
         action = model_action(state, turn)
         if active(state, turn) and action:
             self._runner.launch(("execute", *operation_key(identifier, action)),
@@ -315,7 +344,7 @@ class DemoService:
         def change(document):
             state = deepcopy(document["state"])
             item = state["actions"].get(action_id)
-            if not item or not active(state, item["turn"]) or item["status"] != "queued":
+            if not item or not action_allowed(state, item) or item["status"] != "queued":
                 return None
             if pending and (state["pending"] != pending or pending["signature"] != signature(state, pending["stage"])):
                 item.update(status="failed", code="STALE_INPUT")
@@ -329,8 +358,10 @@ class DemoService:
                 item["signature"] = model_context_signature(state)
             # Для удалённого адаптера starting сохраняется до подтверждения external_id.
             item["status"] = "starting" if pending and hasattr(self._tools, "start") else "running"
-            kind = "tool_started" if pending else ("reply_started" if item["kind"] == "reply" else "model_started")
+            kind = "tool_started" if pending else {"reply": "reply_started", "title": "title_started"}.get(item["kind"], "model_started")
             events = [{"type": "job_progress", "data": {"stage": item["kind"], "status": "Выполняется", "turn_id": item["turn"], "action_id": action_id}}] if pending else []
+            if item["kind"] == "title":
+                events.append({"type": "title_started", "data": {"turn_id": item["turn"]}})
             journal = [record(identifier, item["turn"], state["phase"], kind, "started", action_id, tool=item["kind"], attempt=1)]
             return Change(state, events, journal)
 
@@ -342,6 +373,46 @@ class DemoService:
             key = operation_key(identifier, item)
             task = self._runner.start(key, lambda: factory(saved["state"], item))
             return key, task
+
+    def _schedule_title(self, identifier, item):
+        return self._runner.launch(("execute", *operation_key(identifier, item)),
+                                   lambda: self._generate_title(identifier, item["id"]))
+
+    async def _generate_title(self, identifier, action_id):
+        async def invoke(state, item):
+            text = user_message(state, item["turn"])["text"]
+            return ChatTitle(title=await self._dialog.generate_title(text)).title
+
+        work = await self._begin(identifier, action_id, invoke)
+        if not work:
+            return
+        key, task = work
+        try:
+            title = await task
+            await self._title_finished(identifier, action_id, title)
+        except asyncio.CancelledError:
+            return
+        except Exception as error:
+            await self._title_finished(identifier, action_id, code=type(error).__name__)
+        finally:
+            self._runner.release(key, task)
+
+    async def _title_finished(self, identifier, action_id, title="", code=""):
+        def change(document):
+            state = deepcopy(document["state"])
+            item = state["actions"][action_id]
+            if not action_allowed(state, item):
+                return self._late(identifier, state, item)
+            if item["status"] not in IN_FLIGHT:
+                return None
+            item.update(status="failed" if code else "succeeded", code=code)
+            events = [{"type": "title_failed", "data": {}}] if code else [{"type": "title_updated", "data": {"title": title}}]
+            if not code:
+                state["title"] = title
+            return Change(state, events, [record(identifier, item["turn"], state["phase"],
+                                                 "title_finished", item["status"], action_id, tool="title", code=code)])
+
+        await self._change(identifier, change)
 
     async def interpret(self, identifier, turn, attempt=0):
         current = await self.snapshot(identifier)
@@ -485,7 +556,7 @@ class DemoService:
             if turn not in state["turns"]:
                 raise TurnNotFound(turn)
             message = user_message(state, turn)
-            if (document["version"] != expected or active_turn(state)
+            if (not current_version(document, expected) or active_turn(state)
                     or state["turns"][turn]["status"] != "failed"
                     or not message or not message.get("retry_reply")
                     or (state.get("clarification") or {}).get("turn") != turn
@@ -509,7 +580,7 @@ class DemoService:
             if duplicate(document, turn, fingerprint):
                 return None
             state = deepcopy(document["state"])
-            if document["version"] != expected or active_turn(state):
+            if not current_version(document, expected) or active_turn(state):
                 raise Conflict("Draft version has changed or another turn is active")
             begin_turn(state, turn, now())
             decision = decide(state, proposal, turn)
@@ -752,7 +823,7 @@ class DemoService:
         if item["status"] not in CANCELLING:
             return
         key = operation_key(identifier, item)
-        adapter = self._dialog if item["kind"] in ("model", "reply") else self._tools
+        adapter = self._dialog if item["kind"] in ("model", "reply", "title") else self._tools
         local = await self._runner.stop(key)
         last_target = None
         previous = None
@@ -791,6 +862,10 @@ class DemoService:
                     reply = queued_action(state, turn, "reply")
                     if reply:
                         self._schedule_reply(identifier, reply)
+                elif item["status"] in ("completed", "failed"):
+                    title = queued_action(state, turn, "title")
+                    if title:
+                        self._schedule_title(identifier, title)
             pending = state["pending"]
             if pending and active(state, pending["turn"]):
                 self._schedule_tool(identifier, pending)
@@ -802,9 +877,9 @@ class DemoService:
             changed = False
             events = []
             for item in state["actions"].values():
-                if not active(state, item["turn"]) or item["status"] not in IN_FLIGHT:
+                if not action_allowed(state, item) or item["status"] not in IN_FLIGHT:
                     continue
-                if item["kind"] in ("model", "reply") or getattr(self._tools, "local_only", False):
+                if item["kind"] in ("model", "reply", "title") or getattr(self._tools, "local_only", False):
                     # Модель не применяет предметные результаты сама; MockTools локален.
                     item["status"] = "queued"
                 else:

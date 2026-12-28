@@ -28,6 +28,9 @@ class Dialog:
             {"kind": "attribute", "table": "orders", "name": "id", "value": "bigint"},
         ]}
 
+    async def generate_title(self, text):
+        return "Витрина заказов"
+
     async def generate_reply(self, state):
         self.replies.append(state["clarification"]["reasons"])
         return "Вижу поле id. В какой схеме лежит orders и что служит ключом?"

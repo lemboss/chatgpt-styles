@@ -58,6 +58,7 @@ const keyOptions = computed(() => Object.keys(state.value?.tables?.[keyTable.val
 }).slice(0, 4))
 const subscriptionOptions = computed(() => subscriptionTable.value ? [subscriptionTable.value, `${subscriptionTable.value}_feed`] : [])
 let stream
+let titlesStream
 
 function actions(message) {
   return progress.value.filter(item => item.turn === message.id)
@@ -68,6 +69,9 @@ function cancellationActions(message) {
 }
 
 function cancellationLabel(item) {
+  if (item.kind === 'title') {
+    return ({ cancel_requested: 'Прерываем генерацию названия', cancelled: 'Генерация названия остановлена', cancel_unconfirmed: 'Остановка генерации названия не подтверждена', finished_after_interrupt: 'Запоздалое название отклонено' })[item.status]
+  }
   if (['model', 'reply'].includes(item.kind)) {
     return ({ cancel_requested: 'Прерываем генерацию', cancelled: 'Генерация остановлена', cancel_unconfirmed: 'Остановка генерации у провайдера не подтверждена', finished_after_interrupt: 'Запоздалый ответ отклонён' })[item.status]
   }
@@ -92,6 +96,15 @@ function scroll() {
   })
 }
 
+function updateChat(chat) {
+  const item = conversations.value.find(entry => entry.id === chat.id)
+  if (!item) {
+    conversations.value.unshift(chat)
+  } else if ((chat.version ?? 0) >= (item.version ?? 0)) {
+    Object.assign(item, chat)
+  }
+}
+
 function update(event) {
   if (event.type !== 'snapshot' && event.type !== 'state') return
   if (event.version < version.value) return
@@ -103,8 +116,7 @@ function update(event) {
   if (stopping.value && stopping.value !== `${current.value}/${activeTurn.value}`) stopping.value = ''
   const item = selected.value
   if (item && state.value) {
-    item.title = state.value.title || item.title
-    item.phase = state.value.phase
+    updateChat({ id: item.id, title: state.value.title || item.title, phase: state.value.phase, version: event.version })
   }
   scroll()
 }
@@ -153,7 +165,7 @@ async function send() {
   try {
     if (!current.value) {
       const response = await request('/api/drafts', {})
-      conversations.value.unshift({ id: response.id, title: 'Новая витрина', phase: 'sources' })
+      updateChat({ id: response.id, title: 'Новая витрина', phase: 'sources', version: response.version })
       open(response.id)
     }
     const id = crypto.randomUUID()
@@ -256,12 +268,19 @@ onMounted(async () => {
     conversations.value = await response.json()
     const saved = localStorage.getItem('mart-active')
     open(conversations.value.some(chat => chat.id === saved) ? saved : conversations.value[0]?.id || '')
+    titlesStream = new EventSource('/api/drafts/events')
+    titlesStream.onmessage = message => {
+      try { JSON.parse(message.data).forEach(updateChat) } catch { /* Снимок активного диалога остаётся доступен. */ }
+    }
   } catch (failure) {
     error.value = failure.message
   }
 })
 
-onBeforeUnmount(() => stream?.close())
+onBeforeUnmount(() => {
+  stream?.close()
+  titlesStream?.close()
+})
 </script>
 
 <template>

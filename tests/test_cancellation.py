@@ -33,6 +33,9 @@ class BlockingDialog:
         self.release = asyncio.Event()
         self.calls = 0
 
+    async def generate_title(self, text):
+        return "Витрина заказов"
+
     async def generate_reply(self, state):
         return "Какие сведения добавим?"
 
@@ -310,7 +313,7 @@ class CancellationTest(unittest.IsolatedAsyncioTestCase):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             await client.post(f"/api/drafts/{identifier}/messages", json={"event_id": "turn", "expected_version": 0, "text": "Первая задача"})
             await asyncio.wait_for(dialog.started.wait(), 2)
-            before = await service.snapshot(identifier)
+            before = await wait_state(service, identifier, lambda state: operation(state, "turn", "title")["status"] == "succeeded")
             endpoint = f"/api/drafts/{identifier}/turns/turn/cancel"
             response = await client.post(endpoint, json={"event_id": "stop"})
             self.assertEqual(response.status_code, 200)

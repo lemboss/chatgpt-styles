@@ -12,8 +12,8 @@ def dialog(path):
         if not separator or not module or not symbol:
             raise ValueError("Dialog class path is incomplete")
         instance = getattr(import_module(module), symbol)()
-        if not all(callable(getattr(instance, method, None)) for method in ("interpret", "generate_reply")):
-            raise ValueError("Dialog must implement interpret and generate_reply")
+        if not all(callable(getattr(instance, method, None)) for method in ("interpret", "generate_reply", "generate_title")):
+            raise ValueError("Dialog must implement interpret and generate_reply, as well as generate_title")
         return instance
     except (AttributeError, ImportError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         raise ValueError(f"Cannot load dialog class from {path}: {error}") from error

@@ -8,7 +8,7 @@ from typing import final
 
 from gigachat import GigaChat
 
-from workflow.demo_model import Proposal, Reply, prompt, reply_prompt, structured
+from workflow.demo_model import ChatTitle, Proposal, Reply, TITLE_INSTRUCTIONS, prompt, reply_prompt, structured
 
 
 @final
@@ -26,6 +26,10 @@ class GigaChatDialog:
         if proposal is not None:
             return proposal
         return await self._request(*prompt(text, state), Proposal)
+
+    async def generate_title(self, text):
+        result = await self._request(TITLE_INSTRUCTIONS, text, ChatTitle)
+        return result["title"]
 
     async def generate_reply(self, state):
         result = await self._request(*reply_prompt(state), Reply)

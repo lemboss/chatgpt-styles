@@ -10,6 +10,9 @@ from workflow.demo_storage import Conflict, FileDrafts
 
 
 class ReplyDialog:
+    async def generate_title(self, text):
+        return "Витрина заказов"
+
     async def generate_reply(self, state):
         return "Из каких таблиц будем брать данные?"
 

@@ -205,6 +205,31 @@ describe('Серверный диалог витрины', () => {
     expect(urls).toEqual(['/api/drafts', '/api/drafts', '/api/drafts/draft-new/messages'])
   })
 
+  it('обновляет название нового чата в списке даже после переключения', async () => {
+    fetch.mockImplementation(async (url, options) => ({
+      ok: true,
+      json: async () => url === '/api/drafts' && !options ? [] : url === '/api/drafts' ? { id: 'draft-new', version: 0 } : { version: 1 },
+    }))
+    const view = mount(App)
+    await flushPromises()
+    await view.get('textarea').setValue('Хочу сравнить выручку по магазинам')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    expect(view.get('[data-testid="conversation-item"]').text()).toBe('Новая витрина')
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    streams.find(stream => stream.url === '/api/drafts/events').emit([
+      { id: 'draft-new', title: 'Выручка магазинов', phase: 'sources', version: 3 },
+    ])
+    await flushPromises()
+    expect(view.get('[data-testid="conversation-item"]').text()).toBe('Выручка магазинов')
+    await view.get('[data-testid="conversation-item"]').trigger('click')
+    streams.at(-1).emit({ type: 'state', version: 2, data: { state: { title: 'Новая витрина', phase: 'sources', messages: [], progress: [] } } })
+    await flushPromises()
+    expect(view.get('[data-testid="conversation-item"]').text()).toBe('Выручка магазинов')
+    expect(view.get('.topbar-title').text()).toBe('Выручка магазинов')
+    view.unmount()
+  })
+
   it('предлагает ключ из полей таблицы и позволяет выбрать его', async () => {
     const view = mount(App)
     await flushPromises()

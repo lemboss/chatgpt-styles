@@ -12,6 +12,9 @@ from workflow.demo_storage import FileDrafts
 class Dialog:
     """Возвращает предсказуемые сведения для проверки HTTP хода."""
 
+    async def generate_title(self, text):
+        return "Витрина заказов"
+
     async def generate_reply(self, state):
         return "Из какой таблицы нужны данные?"
 

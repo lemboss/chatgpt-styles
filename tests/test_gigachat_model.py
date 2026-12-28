@@ -59,6 +59,15 @@ class GigaChatDialogTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 await GigaChatDialog("GigaChat-3-Lightning", client).interpret("Витрина", empty("draft-7"))
 
+    async def test_generates_short_title_from_first_message(self):
+        client = Client(json.dumps({"title": "Витрина платежей"}))
+        text = "Нужно посчитать количество платежей"
+        with patch.dict(os.environ, {"GIGACODE_AUTH_KEY": "test-key"}):
+            result = await GigaChatDialog("GigaChat-3-Lightning", client).generate_title(text)
+        self.assertEqual(result, "Витрина платежей")
+        self.assertEqual(client.payload["messages"][1]["content"], text)
+        self.assertIn("title", client.payload["response_format"]["schema"]["properties"])
+
     async def test_generates_free_text_from_clarification(self):
         client = Client(json.dumps({"text": "Подскажите, откуда будем брать данные?"}))
         state = empty("draft-7")

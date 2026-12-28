@@ -65,6 +65,19 @@ async def stream_events(service, identifier, cursor, document):
         await asyncio.sleep(0.5)
 
 
+async def stream_titles(service):
+    previous = None
+    while True:
+        drafts = await service.list()
+        titles = {item["id"]: item["title"] for item in drafts}
+        if titles != previous:
+            yield f"data: {json.dumps(drafts, ensure_ascii=False)}\n\n"
+            previous = titles
+        else:
+            yield ": keepalive\n\n"
+        await asyncio.sleep(0.5)
+
+
 def matches(entry, filters):
     for name in ("turn", "stage", "tool", "kind", "outcome"):
         if filters[name] and entry[name] != filters[name]:
@@ -105,6 +118,10 @@ def basics(app, service):
     @app.get("/api/drafts")
     async def listing():
         return await service.list()
+
+    @app.get("/api/drafts/events")
+    async def titles():
+        return StreamingResponse(stream_titles(service), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 def writes(app, service):

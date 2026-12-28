@@ -169,7 +169,6 @@ def rename(state, proposal, events):
     target = str(proposal.get("target", "")).strip()
     if target and target != state["target"]:
         state["target"] = target
-        state["title"] = target
         state["result"] = None
         if state["pending"] and state["pending"]["stage"] == "assembly":
             state["pending"] = None
@@ -265,8 +264,6 @@ def validate(state, proposal):
 
 def decide(source, proposal, turn):
     state = deepcopy(source)
-    if not state["target"]:
-        state["title"] = "Новая витрина"
     if str(proposal.get("uncertainty", "")).strip():
         return clarify(state, turn, "AMBIGUOUS_INPUT", proposal["uncertainty"])
     facts = proposal.get("facts", [])

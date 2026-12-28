@@ -12,11 +12,6 @@ export function reply(index) {
   return replies[index % replies.length]
 }
 
-export function title(text) {
-  const value = text.trim().replace(/\s+/g, ' ')
-  return value.length > 30 ? `${value.slice(0, 30).trimEnd()}…` : value
-}
-
 export function effect(random = Math.random) {
   return effects[Math.min(effects.length - 1, Math.floor(random() * effects.length))]
 }

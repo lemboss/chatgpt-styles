@@ -1,6 +1,6 @@
 import unittest
 
-from workflow.demo_model import OpenAIDialog, Proposal, Reply, prompt, reply_prompt, structured
+from workflow.demo_model import ChatTitle, OpenAIDialog, Proposal, Reply, prompt, reply_prompt, structured
 from workflow.demo_rules import empty
 
 
@@ -12,6 +12,8 @@ class Responses:
 
     async def parse(self, **arguments):
         self.input = arguments["input"]
+        if arguments["text_format"] is ChatTitle:
+            return type("Response", (), {"output_parsed": ChatTitle(title="Витрина платежей")})()
         if arguments["text_format"] is Reply:
             return type("Response", (), {"output_parsed": Reply(text="Откуда берём данные?")})()
         return type("Response", (), {"output_parsed": Proposal(description="Витрина", facts=[], target="", depth=None, intent="", artifact_id="", revision="", uncertainty="")})()
@@ -26,6 +28,13 @@ class Client:
 
 class OpenAIDialogTest(unittest.IsolatedAsyncioTestCase):
     """Проверяет ограниченный контекст обращения к модели."""
+
+    async def test_generate_title_only_uses_first_message(self):
+        responses = Responses()
+        text = "Нужно посчитать количество платежей"
+        result = await OpenAIDialog("demo-model", Client(responses)).generate_title(text)
+        self.assertEqual(result, "Витрина платежей")
+        self.assertEqual(responses.input, [{"role": "user", "content": text}])
 
     async def test_model_input_cannot_include_full_message_history(self):
         responses = Responses()
