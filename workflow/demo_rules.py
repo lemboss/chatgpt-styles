@@ -302,19 +302,37 @@ def proceed(state, events, turn):
     return build(state, events, turn)
 
 
+def mutate(state, source, proposal, events):
+    describe(state, proposal, events)
+    invalidate(state, source, events)
+    error = deepen(state, proposal, events)
+    if error:
+        return error
+    rename(state, proposal, events)
+    return accept(state, proposal, events)
+
+
+def clarify(state, turn):
+    state["question"] = "Уточните неоднозначные сведения в сообщении"
+    state["activity"] = "Уточняю сведения об источниках"
+    state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
+    return {"state": state, "code": "AMBIGUOUS", "events": [{"type": "question", "data": {"text": state["question"], "turn": turn}}], "action": None}
+
+
+def validate(state, proposal):
+    if conflict(proposal.get("facts", [])):
+        return "CONFLICTING_FACTS"
+    return intent_error(state, proposal)
+
+
 def decide(source, proposal, turn):
     state = deepcopy(source)
     if not state["target"]:
         state["title"] = "Новая витрина"
     if str(proposal.get("uncertainty", "")).strip():
-        state["question"] = "Уточните неоднозначные сведения в сообщении"
-        state["activity"] = "Уточняю сведения об источниках"
-        state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-        return {"state": state, "code": "AMBIGUOUS", "events": [{"type": "question", "data": {"text": state["question"], "turn": turn}}], "action": None}
+        return clarify(state, turn)
     facts = proposal.get("facts", [])
-    if conflict(facts):
-        return rejection(source, "CONFLICTING_FACTS")
-    error = intent_error(state, proposal)
+    error = validate(state, proposal)
     if error:
         return rejection(source, error)
     try:
@@ -323,13 +341,7 @@ def decide(source, proposal, turn):
     except ValueError as error:
         return rejection(source, str(error))
     events = []
-    describe(state, proposal, events)
-    invalidate(state, source, events)
-    error = deepen(state, proposal, events)
-    if error:
-        return rejection(source, error)
-    rename(state, proposal, events)
-    error = accept(state, proposal, events)
+    error = mutate(state, source, proposal, events)
     if error:
         return rejection(source, error)
     return proceed(state, events, turn)

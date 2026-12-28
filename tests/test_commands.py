@@ -51,6 +51,10 @@ class CommandContractsTest(unittest.TestCase):
         with self.assertRaises((FrozenInstanceError, AttributeError)):
             AddTaskDetails("Построить витрину", ()).text = "Другая задача"
 
+
+class CommandApplicationTest(unittest.TestCase):
+    """Проверяет исполнение предметных команд."""
+
     def test_task_details_apply_to_editor(self):
         editor = CommandEditor()
         AddTaskDetails("Построить витрину", ("file-29",)).apply(editor)

@@ -48,16 +48,34 @@ async def stream_events(service, identifier, cursor, document):
         await asyncio.sleep(0.5)
 
 
-def create_app(service=None):
-    service = service or DemoService(FileDrafts(os.getenv("MART_DATA_DIR", "data/drafts")), dialog(Path(__file__).with_name("config.yaml")), MockTools())
+def matches(entry, filters):
+    for name in ("turn", "stage", "tool", "kind", "outcome"):
+        if filters[name] and entry[name] != filters[name]:
+            return False
+    return (not filters["since"] or entry["time"] >= filters["since"]) and (not filters["until"] or entry["time"] <= filters["until"])
 
-    @asynccontextmanager
-    async def lifespan(app):
-        await service.recover()
-        yield
 
-    app = FastAPI(lifespan=lifespan)
+def register(app, service):
+    @app.get("/api/drafts/{identifier}/events")
+    async def events(identifier: str, last_event_id: str | None = Header(None), since: int | None = Query(None)):
+        try:
+            document = await service.snapshot(identifier)
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        cursor = since if since is not None else int(last_event_id) if last_event_id and last_event_id.isdigit() else None
+        return StreamingResponse(stream_events(service, identifier, cursor, document), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    @app.get("/api/drafts/{identifier}/journal")
+    async def journal(identifier: str, turn: str = "", stage: str = "", tool: str = "", kind: str = "", outcome: str = "", since: str = "", until: str = ""):
+        try:
+            entries = (await service.snapshot(identifier))["journal"]
+        except FileNotFoundError:
+            raise HTTPException(404, "Draft was not found")
+        filters = {"turn": turn, "stage": stage, "tool": tool, "kind": kind, "outcome": outcome, "since": since, "until": until}
+        return [entry for entry in entries if matches(entry, filters)]
+
+
+def basics(app, service):
     @app.get("/api/health")
     async def health():
         return {"status": "ok"}
@@ -71,16 +89,8 @@ def create_app(service=None):
     async def listing():
         return await service.list()
 
-    @app.get("/api/drafts/{identifier}")
-    async def snapshot(identifier: str):
-        try:
-            document = await service.snapshot(identifier)
-            return {"id": identifier, "version": document["version"], "cursor": len(document["events"]), "state": document["state"]}
-        except FileNotFoundError:
-            raise HTTPException(404, "Draft was not found")
-        except FormatError:
-            raise HTTPException(500, "Draft format is invalid")
 
+def writes(app, service):
     @app.post("/api/drafts/{identifier}/messages")
     async def message(identifier: str, payload: Message):
         try:
@@ -106,24 +116,30 @@ def create_app(service=None):
         except ValueError as error:
             raise HTTPException(422, str(error))
 
-    @app.get("/api/drafts/{identifier}/events")
-    async def events(identifier: str, last_event_id: str | None = Header(None), since: int | None = Query(None)):
+
+def create_app(service=None):
+    service = service or DemoService(FileDrafts(os.getenv("MART_DATA_DIR", "data/drafts")), dialog(Path(__file__).with_name("config.yaml")), MockTools())
+
+    @asynccontextmanager
+    async def lifespan(app):
+        await service.recover()
+        yield
+
+    app = FastAPI(lifespan=lifespan)
+    basics(app, service)
+    writes(app, service)
+
+    @app.get("/api/drafts/{identifier}")
+    async def snapshot(identifier: str):
         try:
             document = await service.snapshot(identifier)
+            return {"id": identifier, "version": document["version"], "cursor": len(document["events"]), "state": document["state"]}
         except FileNotFoundError:
             raise HTTPException(404, "Draft was not found")
-        cursor = since if since is not None else int(last_event_id) if last_event_id and last_event_id.isdigit() else None
+        except FormatError:
+            raise HTTPException(500, "Draft format is invalid")
 
-        return StreamingResponse(stream_events(service, identifier, cursor, document), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-    @app.get("/api/drafts/{identifier}/journal")
-    async def journal(identifier: str, turn: str = "", stage: str = "", tool: str = "", kind: str = "", outcome: str = "", since: str = "", until: str = ""):
-        try:
-            entries = (await service.snapshot(identifier))["journal"]
-        except FileNotFoundError:
-            raise HTTPException(404, "Draft was not found")
-        return [entry for entry in entries if (not turn or entry["turn"] == turn) and (not stage or entry["stage"] == stage) and (not tool or entry["tool"] == tool) and (not kind or entry["kind"] == kind) and (not outcome or entry["outcome"] == outcome) and (not since or entry["time"] >= since) and (not until or entry["time"] <= until)]
-
+    register(app, service)
     return app
 
 

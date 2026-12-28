@@ -4,7 +4,7 @@ import unittest
 
 from httpx import ASGITransport, AsyncClient
 
-from server import create_app, stream_events
+from server import create_app, matches, stream_events
 from workflow.demo_service import DemoService, MockTools
 from workflow.demo_storage import FileDrafts
 
@@ -42,3 +42,8 @@ class DemoApiTest(unittest.IsolatedAsyncioTestCase):
             event = await asyncio.wait_for(anext(stream), 1)
             await stream.aclose()
             self.assertEqual(event.split("\n", 1)[0], "id: 2")
+
+    def test_journal_filter_excludes_older_events(self):
+        entry = {"turn": "turn-8", "stage": "sources", "tool": "", "kind": "message", "outcome": "saved", "time": "2026-12-27T09:00:00+00:00"}
+        filters = {"turn": "turn-8", "stage": "", "tool": "", "kind": "", "outcome": "", "since": "2026-12-28T00:00:00+00:00", "until": ""}
+        self.assertFalse(matches(entry, filters))

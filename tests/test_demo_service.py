@@ -49,6 +49,44 @@ class ConflictOnceDrafts(FileDrafts):
         return await super().commit(identifier, expected, state, records, receipt, fingerprint, journal)
 
 
+def facts():
+    return [
+        {"kind": "table", "table": "orders", "name": "", "value": ""},
+        {"kind": "schema", "table": "orders", "name": "", "value": "sales"},
+        {"kind": "attribute", "table": "orders", "name": "id", "value": "bigint"},
+        {"kind": "key", "table": "orders", "name": "id", "value": "ключ"},
+        {"kind": "partition", "table": "orders", "name": "", "value": "нет"},
+        {"kind": "subscription", "table": "orders", "name": "", "value": "orders_feed"},
+    ]
+
+
+async def ready(service, identifier, name):
+    for _ in range(100):
+        saved = await service.snapshot(identifier)
+        if saved["state"][name]:
+            return saved
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{name} cannot become ready")
+
+
+async def changed(service, identifier, previous):
+    for _ in range(100):
+        saved = await service.snapshot(identifier)
+        if saved["state"]["prototype"] and saved["state"]["prototype"]["id"] != previous:
+            return saved
+        await asyncio.sleep(0.02)
+    raise AssertionError("prototype cannot change")
+
+
+async def finalized(service, identifier, saved):
+    turn = str(uuid4())
+    await service.command(identifier, turn, saved["version"], {"target": "mart_orders"})
+    saved = await ready(service, identifier, "result")
+    version = saved["version"]
+    await service.command(identifier, turn, 0, {"target": "mart_orders"})
+    return await service.snapshot(identifier), version
+
+
 class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
     """Проверяет вопрос после разбора первого сообщения."""
 
@@ -109,6 +147,10 @@ class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
             saved = await service.snapshot(draft["id"])
             self.assertEqual(saved["state"]["messages"][-1]["sources"]["orders"]["schema"], "sales")
 
+
+class DemoAnswerTest(unittest.IsolatedAsyncioTestCase):
+    """Проверяет пояснения и связь ответов с сообщениями."""
+
     def test_old_question_action_returns_to_its_message(self):
         state = empty("draft-7")
         state["messages"].append({"id": "turn-8", "role": "user", "text": "Заказы", "status": "done"})
@@ -145,55 +187,26 @@ class DemoServiceTest(unittest.IsolatedAsyncioTestCase):
         state["question"] = "Укажите ключ таблицы transactions"
         self.assertIn("подписки таблицы transactions", answer(state))
 
+
+class DemoFlowTest(unittest.IsolatedAsyncioTestCase):
+    """Проверяет выполнение этапов и восстановление после ошибок."""
+
     async def test_confirmed_sources_reach_one_final_result(self):
         with tempfile.TemporaryDirectory() as path:
             service = DemoService(FileDrafts(path), Dialog(), MockTools())
             draft = await service.create()
-            facts = [
-                {"kind": "table", "table": "orders", "name": "", "value": ""},
-                {"kind": "schema", "table": "orders", "name": "", "value": "sales"},
-                {"kind": "attribute", "table": "orders", "name": "id", "value": "bigint"},
-                {"kind": "key", "table": "orders", "name": "id", "value": "ключ"},
-                {"kind": "partition", "table": "orders", "name": "", "value": "нет"},
-                {"kind": "subscription", "table": "orders", "name": "", "value": "orders_feed"},
-            ]
             turn = str(uuid4())
-            await service.command(draft["id"], turn, 0, {"description": "Витрина заказов", "facts": facts, "intent": "confirm_sources"})
-            for _ in range(100):
-                saved = await service.snapshot(draft["id"])
-                if saved["state"]["profile"]:
-                    break
-                await asyncio.sleep(0.02)
+            await service.command(draft["id"], turn, 0, {"description": "Витрина заказов", "facts": facts(), "intent": "confirm_sources"})
+            saved = await ready(service, draft["id"], "profile")
             await service.command(draft["id"], str(uuid4()), saved["version"], {"intent": "continue_profile", "artifact_id": saved["state"]["profile"]["id"]})
-            for _ in range(100):
-                saved = await service.snapshot(draft["id"])
-                if saved["state"]["prototype"]:
-                    break
-                await asyncio.sleep(0.02)
+            saved = await ready(service, draft["id"], "prototype")
             previous = saved["state"]["prototype"]["id"]
             report = saved["state"]["profile"]["id"]
             await service.command(draft["id"], str(uuid4()), saved["version"], {"intent": "revise_algorithm", "artifact_id": previous, "revision": "Считать только оплаченные заказы"})
-            for _ in range(100):
-                saved = await service.snapshot(draft["id"])
-                if saved["state"]["prototype"] and saved["state"]["prototype"]["id"] != previous:
-                    break
-                await asyncio.sleep(0.02)
+            saved = await changed(service, draft["id"], previous)
             await service.command(draft["id"], str(uuid4()), saved["version"], {"intent": "accept_algorithm", "artifact_id": saved["state"]["prototype"]["id"]})
-            for _ in range(100):
-                saved = await service.snapshot(draft["id"])
-                if saved["state"]["physical"]:
-                    break
-                await asyncio.sleep(0.02)
-            target_turn = str(uuid4())
-            await service.command(draft["id"], target_turn, saved["version"], {"target": "mart_orders"})
-            for _ in range(100):
-                saved = await service.snapshot(draft["id"])
-                if saved["state"]["result"]:
-                    break
-                await asyncio.sleep(0.02)
-            previous_version = saved["version"]
-            await service.command(draft["id"], target_turn, 0, {"target": "mart_orders"})
-            saved = await service.snapshot(draft["id"])
+            saved = await ready(service, draft["id"], "physical")
+            saved, previous_version = await finalized(service, draft["id"], saved)
             started = next(entry for entry in saved["journal"] if entry["kind"] == "tool_started")
             self.assertEqual((saved["state"]["phase"], saved["state"]["result"]["target"], started["turn"], saved["state"]["profile"]["id"], "Считать только оплаченные заказы" in saved["state"]["prototype"]["algorithm"], saved["version"]), ("complete", "mart_orders", turn, report, True, previous_version))
 

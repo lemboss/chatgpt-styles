@@ -29,6 +29,9 @@ class GigaChatDialog:
         if not credentials:
             raise RuntimeError("GigaChat authorization key is missing")
         instructions, content = prompt(text, state)
+        return await self._request(credentials, instructions, content)
+
+    async def _request(self, credentials, instructions, content):
         schema = Proposal.model_json_schema()
         async with self._factory(
             credentials=credentials,

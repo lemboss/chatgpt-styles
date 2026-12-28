@@ -110,20 +110,41 @@ def linked(source):
         if item["text"] == "Разбираю сообщение" and users:
             item["turn"] = users[-1]
             continue
-        for offset in range(index, len(questions)):
-            event = questions[offset]
-            if event["data"]["text"] == item["text"]:
-                item["turn"] = event["data"]["turn"]
-                item["text"] = activity(item["text"], item["stage"])
-                index = offset + 1
-                break
+        index = associate(item, questions, index)
     return document
+
+
+def associate(item, questions, index):
+    for offset in range(index, len(questions)):
+        event = questions[offset]
+        if event["data"]["text"] == item["text"]:
+            item["turn"] = event["data"]["turn"]
+            item["text"] = activity(item["text"], item["stage"])
+            return offset + 1
+    return index
 
 
 def record(draft, turn, stage, kind, outcome, action="", source="process", tool="", duration=0, attempt=0, code=""):
     entry = {"time": datetime.now(timezone.utc).isoformat(), "draft": draft, "turn": turn, "stage": stage, "kind": kind, "outcome": outcome, "action": action, "source": source, "tool": tool, "duration_ms": duration, "attempt": attempt, "code": code}
     logging.getLogger("workflow").info(json.dumps(entry, ensure_ascii=False))
     return entry
+
+
+def duplicate(document, turn, fingerprint):
+    if turn not in document["receipts"]:
+        return {}
+    if document["receipts"][turn]["fingerprint"] != fingerprint:
+        raise Conflict("Turn identifier was reused with different content")
+    return document["receipts"][turn]
+
+
+def completion(identifier, action, result, decision, started, attempt):
+    if decision["code"] == "STALE_JOB":
+        return [{"type": "job_stale", "data": {"stage": action["stage"]}}], [record(identifier, action["turn"], action["stage"], "tool_result", "stale", action["id"], tool=action["stage"], duration=round((time.monotonic() - started) * 1000), attempt=attempt, code="STALE_INPUT")]
+    reply = answer(decision["state"]) if decision["state"].get("question") else result["summary"]
+    assistant(decision["state"], action["turn"], reply)
+    decision["events"].extend([{"type": "assistant_message", "data": {"text": reply}}, {"type": "state", "data": {"state": decision["state"]}}])
+    return decision["events"], [record(identifier, action["turn"], action["stage"], "tool_finished", "success", action["id"], tool=action["stage"], duration=round((time.monotonic() - started) * 1000), attempt=attempt)]
 
 
 @final
@@ -179,10 +200,9 @@ class DemoService:
             raise ValueError("Message cannot be empty")
         document = await self.snapshot(identifier)
         fingerprint = sha256(text.encode()).hexdigest()
-        if turn in document["receipts"]:
-            if document["receipts"][turn]["fingerprint"] != fingerprint:
-                raise Conflict("Turn identifier was reused with different content")
-            return document["receipts"][turn]
+        receipt = duplicate(document, turn, fingerprint)
+        if receipt:
+            return receipt
         if document["version"] != expected:
             raise Conflict("Draft version has changed")
         state = deepcopy(document["state"])
@@ -201,28 +221,37 @@ class DemoService:
         try:
             proposal = await self._dialog.interpret(message["text"], document["state"])
         except Exception as error:
-            document = await self.snapshot(identifier)
-            state = deepcopy(document["state"])
-            next(item for item in state["messages"] if item["id"] == turn)["status"] = "error"
-            state["question"] = "Для обработки сообщения не настроен ключ GigaChat" if str(error) == "GigaChat authorization key is missing" else "Не удалось разобрать сообщение. Повторите отправку"
-            state["activity"] = "Разбор сообщения остановлен"
-            state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-            assistant(state, turn, state["question"])
-            journal = [record(identifier, turn, state["phase"], "model_failed", "error", code=type(error).__name__)]
-            await self._drafts.commit(identifier, document["version"], state, [{"type": "error", "data": {"text": state["question"]}}, {"type": "assistant_message", "data": {"text": state["question"]}}, {"type": "state", "data": {"state": state}}], journal=journal)
+            await self._model_failure(identifier, turn, error)
             return
         current = await self.snapshot(identifier)
         if current["version"] != document["version"]:
             if attempt < 2:
                 return await self.interpret(identifier, turn, attempt + 1)
-            state = deepcopy(current["state"])
-            next(item for item in state["messages"] if item["id"] == turn)["status"] = "error"
-            state["question"] = "Черновик изменился во время разбора. Повторите отправку"
-            state["activity"] = "Разбор сообщения остановлен"
-            state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-            assistant(state, turn, state["question"])
-            await self._drafts.commit(identifier, current["version"], state, [{"type": "error", "data": {"text": state["question"]}}, {"type": "assistant_message", "data": {"text": state["question"]}}, {"type": "state", "data": {"state": state}}], journal=[record(identifier, turn, state["phase"], "model_result", "outdated")])
+            await self._outdated(identifier, turn, current)
             return
+        await self._interpreted(identifier, turn, current, message, proposal)
+
+    async def _model_failure(self, identifier, turn, error):
+        document = await self.snapshot(identifier)
+        state = deepcopy(document["state"])
+        next(item for item in state["messages"] if item["id"] == turn)["status"] = "error"
+        state["question"] = "Для обработки сообщения не настроен ключ GigaChat" if str(error) == "GigaChat authorization key is missing" else "Не удалось разобрать сообщение. Повторите отправку"
+        state["activity"] = "Разбор сообщения остановлен"
+        state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
+        assistant(state, turn, state["question"])
+        journal = [record(identifier, turn, state["phase"], "model_failed", "error", code=type(error).__name__)]
+        await self._drafts.commit(identifier, document["version"], state, [{"type": "error", "data": {"text": state["question"]}}, {"type": "assistant_message", "data": {"text": state["question"]}}, {"type": "state", "data": {"state": state}}], journal=journal)
+
+    async def _outdated(self, identifier, turn, current):
+        state = deepcopy(current["state"])
+        next(item for item in state["messages"] if item["id"] == turn)["status"] = "error"
+        state["question"] = "Черновик изменился во время разбора. Повторите отправку"
+        state["activity"] = "Разбор сообщения остановлен"
+        state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
+        assistant(state, turn, state["question"])
+        await self._drafts.commit(identifier, current["version"], state, [{"type": "error", "data": {"text": state["question"]}}, {"type": "assistant_message", "data": {"text": state["question"]}}, {"type": "state", "data": {"state": state}}], journal=[record(identifier, turn, state["phase"], "model_result", "outdated")])
+
+    async def _interpreted(self, identifier, turn, current, message, proposal):
         state = deepcopy(current["state"])
         next(item for item in state["messages"] if item["id"] == turn)["status"] = "done"
         decision = decide(state, grounded(proposal, message["text"], state), turn)
@@ -244,10 +273,9 @@ class DemoService:
     async def command(self, identifier, turn, expected, proposal):
         document = await self.snapshot(identifier)
         fingerprint = sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()
-        if turn in document["receipts"]:
-            if document["receipts"][turn]["fingerprint"] != fingerprint:
-                raise Conflict("Turn identifier was reused with different content")
-            return document["receipts"][turn]
+        receipt = duplicate(document, turn, fingerprint)
+        if receipt:
+            return receipt
         if document["version"] != expected:
             raise Conflict("Draft version has changed")
         decision = decide(document["state"], proposal, turn)
@@ -265,42 +293,45 @@ class DemoService:
 
     async def run(self, identifier, action):
         started = time.monotonic()
-        for attempt in range(1, 4):
-            document = await self.snapshot(identifier)
-            if document["state"]["pending"] != action:
-                return
-            journal = [record(identifier, action["turn"], action["stage"], "tool_started", "started", action["id"], tool=action["stage"], attempt=attempt)]
-            try:
-                await self._drafts.commit(identifier, document["version"], document["state"], [{"type": "job_progress", "data": {"stage": action["stage"], "status": "Выполняется"}}], journal=journal)
-                break
-            except Conflict:
-                if attempt == 3:
-                    raise
+        document = await self._start(identifier, action)
+        if not document:
+            return
         try:
             result = await self._tools.run(action, document["state"])
         except Exception:
-            current = await self.snapshot(identifier)
-            state = deepcopy(current["state"])
-            if state["pending"] == action:
-                state["pending"] = None
-                state["question"] = "Этап завершился ошибкой. Повторите действие"
-                state["activity"] = "Выполнение действия остановлено"
-                state["progress"].append({"turn": action["turn"], "stage": state["phase"], "text": state["activity"]})
-                assistant(state, action["turn"], state["question"])
-                await self._drafts.commit(identifier, current["version"], state, [{"type": "error", "data": {"text": state["question"]}}, {"type": "assistant_message", "data": {"text": state["question"]}}, {"type": "state", "data": {"state": state}}], journal=[record(identifier, action["turn"], action["stage"], "tool_failed", "error", action["id"], tool=action["stage"], duration=round((time.monotonic() - started) * 1000), attempt=1, code="MOCK_FAILED")])
+            await self._fail(identifier, action, started)
             return
+        await self._finish(identifier, action, result, started)
+
+    async def _start(self, identifier, action):
+        for attempt in range(1, 4):
+            document = await self.snapshot(identifier)
+            if document["state"]["pending"] != action:
+                return {}
+            journal = [record(identifier, action["turn"], action["stage"], "tool_started", "started", action["id"], tool=action["stage"], attempt=attempt)]
+            try:
+                await self._drafts.commit(identifier, document["version"], document["state"], [{"type": "job_progress", "data": {"stage": action["stage"], "status": "Выполняется"}}], journal=journal)
+                return document
+            except Conflict:
+                if attempt == 3:
+                    raise
+
+    async def _fail(self, identifier, action, started):
+        current = await self.snapshot(identifier)
+        state = deepcopy(current["state"])
+        if state["pending"] == action:
+            state["pending"] = None
+            state["question"] = "Этап завершился ошибкой. Повторите действие"
+            state["activity"] = "Выполнение действия остановлено"
+            state["progress"].append({"turn": action["turn"], "stage": state["phase"], "text": state["activity"]})
+            assistant(state, action["turn"], state["question"])
+            await self._drafts.commit(identifier, current["version"], state, [{"type": "error", "data": {"text": state["question"]}}, {"type": "assistant_message", "data": {"text": state["question"]}}, {"type": "state", "data": {"state": state}}], journal=[record(identifier, action["turn"], action["stage"], "tool_failed", "error", action["id"], tool=action["stage"], duration=round((time.monotonic() - started) * 1000), attempt=1, code="MOCK_FAILED")])
+
+    async def _finish(self, identifier, action, result, started):
         for attempt in range(1, 4):
             current = await self.snapshot(identifier)
             decision = complete(current["state"], action, result)
-            if decision["code"] == "STALE_JOB":
-                records = [{"type": "job_stale", "data": {"stage": action["stage"]}}]
-                journal = [record(identifier, action["turn"], action["stage"], "tool_result", "stale", action["id"], tool=action["stage"], duration=round((time.monotonic() - started) * 1000), attempt=attempt, code="STALE_INPUT")]
-            else:
-                reply = answer(decision["state"]) if decision["state"].get("question") else result["summary"]
-                assistant(decision["state"], action["turn"], reply)
-                decision["events"].extend([{"type": "assistant_message", "data": {"text": reply}}, {"type": "state", "data": {"state": decision["state"]}}])
-                records = decision["events"]
-                journal = [record(identifier, action["turn"], action["stage"], "tool_finished", "success", action["id"], tool=action["stage"], duration=round((time.monotonic() - started) * 1000), attempt=attempt)]
+            records, journal = completion(identifier, action, result, decision, started, attempt)
             try:
                 await self._drafts.commit(identifier, current["version"], decision["state"], records, journal=journal)
                 if decision["action"]:

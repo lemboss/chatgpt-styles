@@ -19,6 +19,24 @@ class FormatError(Exception):
     """Сообщает о повреждённом или неподдерживаемом файле черновика."""
 
 
+def updated(document, expected, state, records, receipt, fingerprint, journal):
+    if receipt and receipt in document["receipts"]:
+        if document["receipts"][receipt]["fingerprint"] != fingerprint:
+            raise Conflict("Turn identifier was reused with different content")
+        return False
+    if document["version"] != expected:
+        raise Conflict("Draft version has changed")
+    version = expected + 1
+    for record in records:
+        document["events"].append({"id": len(document["events"]) + 1, "version": version, "type": record["type"], "data": record["data"]})
+    document["version"] = version
+    document["state"] = state
+    document["journal"].extend(journal)
+    if receipt:
+        document["receipts"][receipt] = {"version": version, "cursor": len(document["events"]), "fingerprint": fingerprint}
+    return True
+
+
 @final
 class FileDrafts:
     """Хранит один черновик и его события в одном атомарно заменяемом файле."""
@@ -93,21 +111,8 @@ class FileDrafts:
         handle = self._lock(identifier)
         try:
             document = self._read(identifier)
-            if receipt and receipt in document["receipts"]:
-                if document["receipts"][receipt]["fingerprint"] != fingerprint:
-                    raise Conflict("Turn identifier was reused with different content")
-                return document
-            if document["version"] != expected:
-                raise Conflict("Draft version has changed")
-            version = expected + 1
-            for record in records:
-                document["events"].append({"id": len(document["events"]) + 1, "version": version, "type": record["type"], "data": record["data"]})
-            document["version"] = version
-            document["state"] = state
-            document["journal"].extend(journal)
-            if receipt:
-                document["receipts"][receipt] = {"version": version, "cursor": len(document["events"]), "fingerprint": fingerprint}
-            self._write(identifier, document)
+            if updated(document, expected, state, records, receipt, fingerprint, journal):
+                self._write(identifier, document)
             return document
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)

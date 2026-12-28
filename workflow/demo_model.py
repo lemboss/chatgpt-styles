@@ -72,22 +72,22 @@ class OpenAIDialog:
             client = AsyncOpenAI()
         else:
             client = self._client
-        instructions, content = prompt(text, state)
         try:
-            response = await asyncio.wait_for(
-                client.responses.parse(
-                    model=self._model,
-                    reasoning={"effort": "low"},
-                    instructions=instructions,
-                    input=[{"role": "user", "content": content}],
-                    text_format=Proposal,
-                    store=False,
-                ),
-                timeout=45,
-            )
+            return await self._parse(client, text, state)
         finally:
             if self._client is None:
                 await client.close()
+
+    async def _parse(self, client, text, state):
+        instructions, content = prompt(text, state)
+        response = await asyncio.wait_for(client.responses.parse(
+            model=self._model,
+            reasoning={"effort": "low"},
+            instructions=instructions,
+            input=[{"role": "user", "content": content}],
+            text_format=Proposal,
+            store=False,
+        ), timeout=45)
         if response.output_parsed is None:
             raise RuntimeError("Model response cannot be interpreted")
         return response.output_parsed.model_dump()

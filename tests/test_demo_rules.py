@@ -50,6 +50,10 @@ class DemoRulesTest(unittest.TestCase):
         result = decide(state, {"depth": 4}, "turn-8")
         self.assertEqual((result["state"]["profile"], result["state"]["tables"]), (None, state["tables"]))
 
+
+class DemoTransitionTest(unittest.TestCase):
+    """Проверяет переходы между этапами после изменения сведений."""
+
     def test_old_profile_result_cannot_replace_changed_sources(self):
         state = empty("draft-7")
         state["task"] = "Витрина"
@@ -85,6 +89,10 @@ class DemoRulesTest(unittest.TestCase):
         state = empty("draft-7")
         result = decide(state, {"description": "Витрина заказов"}, "turn-8")
         self.assertEqual(result["state"]["progress"][-1]["turn"], "turn-8")
+
+
+class DemoQuestionTest(unittest.TestCase):
+    """Проверяет порядок и нумерацию уточняющих вопросов."""
 
     def test_key_question_shows_its_place_among_source_questions(self):
         state = empty("draft-7")
