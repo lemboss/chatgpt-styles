@@ -1,8 +1,10 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
 const theme = ref(localStorage.getItem('chat-theme') || 'light')
 const conversations = ref([])
+const pendingRequests = reactive(new Map())
+const seenResponses = reactive(new Map())
 const current = ref('')
 const state = ref(null)
 const version = ref(0)
@@ -42,7 +44,7 @@ const activeTurn = computed(() => {
   return state.value?.pending?.turn || messages.value.find(message => message.role === 'user' && message.status === 'pending')?.id || acceptedTurn.value
 })
 const stoppingCurrent = computed(() => Boolean(activeTurn.value) && stopping.value === `${current.value}/${activeTurn.value}`)
-const locked = computed(() => sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(activeTurn.value))
+const locked = computed(() => sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(activeTurn.value) || Boolean(selected.value?.active_turn_id) || pendingRequests.has(current.value))
 const clarification = computed(() => state.value?.clarification)
 const reasons = computed(() => clarification.value?.reasons ?? [])
 const lastUser = computed(() => messages.value.findLast(message => message.role === 'user'))
@@ -58,7 +60,8 @@ const keyOptions = computed(() => Object.keys(state.value?.tables?.[keyTable.val
 }).slice(0, 4))
 const subscriptionOptions = computed(() => subscriptionTable.value ? [subscriptionTable.value, `${subscriptionTable.value}_feed`] : [])
 let stream
-let titlesStream
+let draftsStream
+let navigation = 0
 
 function actions(message) {
   return progress.value.filter(item => item.turn === message.id)
@@ -96,13 +99,58 @@ function scroll() {
   })
 }
 
+function rememberResponse(id, response) {
+  if (seenResponses.get(id) === (response || '')) return
+  seenResponses.set(id, response || '')
+  localStorage.setItem(`mart-seen-response:${id}`, response || '')
+}
+
+function initializeReadState(chat, initial) {
+  if (seenResponses.has(chat.id) || !Object.hasOwn(chat, 'last_response_id')) return
+  const saved = localStorage.getItem(`mart-seen-response:${chat.id}`)
+  if (saved !== null) seenResponses.set(chat.id, saved)
+  else rememberResponse(chat.id, initial ? chat.last_response_id : '')
+}
+
+function markViewed() {
+  const chat = selected.value
+  const response = state.value?.last_response_id
+  if (document.visibilityState !== 'hidden' && chat && response && response === chat.last_response_id) {
+    rememberResponse(chat.id, response)
+  }
+}
+
+function conversationStatus(chat) {
+  if (pendingRequests.has(chat.id) || chat.active_turn_id) return 'loading'
+  if (chat.last_response_id && seenResponses.get(chat.id) !== chat.last_response_id) return 'unread'
+  return ''
+}
+
+function beginRequest(id) {
+  pendingRequests.set(id, { minimumVersion: (conversations.value.find(chat => chat.id === id)?.version ?? 0) + 1, accepted: false })
+}
+
+function reconcileRequest(chat) {
+  const pending = pendingRequests.get(chat.id)
+  if (pending?.accepted && chat.version >= pending.minimumVersion) pendingRequests.delete(chat.id)
+}
+
+function acceptRequest(id, receipt) {
+  const pending = pendingRequests.get(id)
+  if (!pending) return
+  pending.accepted = true
+  pending.minimumVersion = Math.max(pending.minimumVersion, receipt.version ?? 0)
+  const chat = conversations.value.find(entry => entry.id === id)
+  if (chat) reconcileRequest(chat)
+}
+
 function updateChat(chat) {
   const item = conversations.value.find(entry => entry.id === chat.id)
-  if (!item) {
-    conversations.value.unshift(chat)
-  } else if ((chat.version ?? 0) >= (item.version ?? 0)) {
-    Object.assign(item, chat)
-  }
+  if (item && (chat.version ?? 0) < (item.version ?? 0)) return
+  initializeReadState(chat, false)
+  if (!item) conversations.value.unshift(chat)
+  else Object.assign(item, chat)
+  reconcileRequest(item || chat)
 }
 
 function update(event) {
@@ -116,12 +164,17 @@ function update(event) {
   if (stopping.value && stopping.value !== `${current.value}/${activeTurn.value}`) stopping.value = ''
   const item = selected.value
   if (item && state.value) {
-    updateChat({ id: item.id, title: state.value.title || item.title, phase: state.value.phase, version: event.version })
+    const summary = { id: item.id, title: state.value.title || item.title, phase: state.value.phase, version: event.version }
+    if (Object.hasOwn(state.value, 'active_turn_id')) summary.active_turn_id = state.value.active_turn_id
+    if (Object.hasOwn(state.value, 'last_response_id')) summary.last_response_id = state.value.last_response_id
+    updateChat(summary)
+    markViewed()
   }
   scroll()
 }
 
 function open(id) {
+  navigation += 1
   stream?.close()
   current.value = id
   localStorage.setItem('mart-active', id)
@@ -151,7 +204,7 @@ function open(id) {
 async function request(path, body, refresh = true) {
   const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   if (!response.ok) {
-    if (response.status === 409 && refresh) open(current.value)
+    if (response.status === 409 && refresh && path.startsWith(`/api/drafts/${current.value}/`)) open(current.value)
     throw new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : 'Не удалось сохранить действие')
   }
   return response.json()
@@ -162,24 +215,33 @@ async function send() {
   if (!text || locked.value) return
   sending.value = true
   error.value = ''
+  let draftId = current.value
+  let expectedVersion = version.value
+  const startedNavigation = navigation
   try {
-    if (!current.value) {
+    if (!draftId) {
       const response = await request('/api/drafts', {})
-      updateChat({ id: response.id, title: 'Новая витрина', phase: 'sources', version: response.version })
-      open(response.id)
+      draftId = response.id
+      expectedVersion = response.version
+      updateChat({ id: draftId, title: 'Новая витрина', phase: 'sources', version: response.version, active_turn_id: null, last_response_id: null })
+      if (navigation === startedNavigation) open(draftId)
     }
     const id = crypto.randomUUID()
-    waiting.value = id
-    const draftId = current.value
-    const receipt = await request(`/api/drafts/${draftId}/messages`, { event_id: id, expected_version: version.value, text })
+    if (current.value === draftId) waiting.value = id
+    beginRequest(draftId)
+    const receipt = await request(`/api/drafts/${draftId}/messages`, { event_id: id, expected_version: expectedVersion, text })
+    acceptRequest(draftId, receipt)
     if (current.value !== draftId) return
     if (!state.value?.turns?.[id]) acceptedTurn.value = id
     waitingVersion.value = receipt.version
     if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
     draft.value = ''
   } catch (failure) {
-    waiting.value = ''
-    error.value = failure.message
+    pendingRequests.delete(draftId)
+    if (current.value === draftId) {
+      waiting.value = ''
+      error.value = failure.message
+    }
   } finally {
     sending.value = false
   }
@@ -187,20 +249,27 @@ async function send() {
 
 async function retry(message) {
   if (locked.value) return
+  const draftId = current.value
   sending.value = true
   waiting.value = message.id
   error.value = ''
+  beginRequest(draftId)
   try {
+    const receipt = message.retry_reply
+      ? await request(`/api/drafts/${draftId}/turns/${encodeURIComponent(message.id)}/retry-reply`, { event_id: crypto.randomUUID(), expected_version: version.value })
+      : await request(`/api/drafts/${draftId}/messages`, { event_id: message.id, expected_version: version.value, text: message.text })
+    acceptRequest(draftId, receipt)
+    if (current.value !== draftId) return
     if (message.retry_reply) {
-      const receipt = await request(`/api/drafts/${current.value}/turns/${encodeURIComponent(message.id)}/retry-reply`, { event_id: crypto.randomUUID(), expected_version: version.value })
       waitingVersion.value = receipt.version
       if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
-    } else {
-      await request(`/api/drafts/${current.value}/messages`, { event_id: message.id, expected_version: version.value, text: message.text })
     }
   } catch (failure) {
-    waiting.value = ''
-    error.value = failure.message
+    pendingRequests.delete(draftId)
+    if (current.value === draftId) {
+      waiting.value = ''
+      error.value = failure.message
+    }
   } finally {
     sending.value = false
   }
@@ -208,18 +277,21 @@ async function retry(message) {
 
 async function command(proposal) {
   if (!current.value || locked.value) return
+  const draftId = current.value
   sending.value = true
   error.value = ''
+  beginRequest(draftId)
   try {
     const id = crypto.randomUUID()
-    const draftId = current.value
     const receipt = await request(`/api/drafts/${draftId}/commands`, { event_id: id, expected_version: version.value, proposal })
+    acceptRequest(draftId, receipt)
     if (current.value !== draftId) return
     if (!state.value?.turns?.[id]) acceptedTurn.value = id
     waitingVersion.value = receipt.version
-    if (version.value >= waitingVersion.value) waitingVersion.value = 0
+    if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
   } catch (failure) {
-    error.value = failure.message
+    pendingRequests.delete(draftId)
+    if (current.value === draftId) error.value = failure.message
   } finally {
     sending.value = false
   }
@@ -262,15 +334,20 @@ function toggleTheme() {
 }
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', markViewed)
   try {
     const response = await fetch('/api/drafts')
     if (!response.ok) throw new Error('Список диалогов недоступен')
     conversations.value = await response.json()
+    conversations.value.forEach(chat => initializeReadState(chat, true))
     const saved = localStorage.getItem('mart-active')
     open(conversations.value.some(chat => chat.id === saved) ? saved : conversations.value[0]?.id || '')
-    titlesStream = new EventSource('/api/drafts/events')
-    titlesStream.onmessage = message => {
-      try { JSON.parse(message.data).forEach(updateChat) } catch { /* Снимок активного диалога остаётся доступен. */ }
+    draftsStream = new EventSource('/api/drafts/events')
+    draftsStream.onmessage = message => {
+      try {
+        JSON.parse(message.data).forEach(chat => updateChat(chat))
+        markViewed()
+      } catch { /* Снимок активного диалога остаётся доступен. */ }
     }
   } catch (failure) {
     error.value = failure.message
@@ -278,8 +355,9 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', markViewed)
   stream?.close()
-  titlesStream?.close()
+  draftsStream?.close()
 })
 </script>
 
@@ -297,6 +375,7 @@ onBeforeUnmount(() => {
           <p class="history-title">Черновики</p>
           <button v-for="chat in conversations" :key="chat.id" class="conversation-item" :class="{ 'conversation-item--active': current === chat.id }" type="button" data-testid="conversation-item" :aria-current="current === chat.id ? 'page' : undefined" @click="open(chat.id)">
             <span class="conversation-name">{{ chat.title }}</span>
+            <span v-if="conversationStatus(chat)" class="conversation-indicator" :class="`conversation-indicator--${conversationStatus(chat)}`" data-testid="conversation-indicator" :data-status="conversationStatus(chat)" :aria-label="conversationStatus(chat) === 'loading' ? 'Ответ готовится' : 'Новый ответ'" :title="conversationStatus(chat) === 'loading' ? 'Ответ готовится' : 'Новый ответ'" role="img"></span>
           </button>
         </nav>
       </div>

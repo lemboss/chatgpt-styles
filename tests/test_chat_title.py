@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 
-from server import stream_titles
+from server import stream_drafts
 from workflow.demo_service import DemoService, MockTools
 from workflow.demo_storage import FileDrafts
 
@@ -139,7 +139,7 @@ class ChatTitleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_sidebar_stream_updates_when_title_is_ready(self):
         await self.start()
-        stream = stream_titles(self.service)
+        stream = stream_drafts(self.service)
         first = json.loads((await asyncio.wait_for(anext(stream), 1)).removeprefix("data: "))
         self.assertEqual(first[0]["title"], "Новая витрина")
         self.dialog.title_release.set()
@@ -147,3 +147,29 @@ class ChatTitleTest(unittest.IsolatedAsyncioTestCase):
         updated = json.loads((await asyncio.wait_for(anext(stream), 2)).removeprefix("data: "))
         self.assertEqual(updated[0]["title"], "Аналитика розничных продаж")
         await stream.aclose()
+
+    async def test_sidebar_stream_tracks_reply_even_when_title_does_not_change(self):
+        stream = stream_drafts(self.service)
+        initial = json.loads((await asyncio.wait_for(anext(stream), 1)).removeprefix("data: "))[0]
+        self.assertIsNone(initial["active_turn_id"])
+        self.assertIsNone(initial["last_response_id"])
+        await self.start()
+        running = json.loads((await asyncio.wait_for(anext(stream), 2)).removeprefix("data: "))[0]
+        self.assertEqual(running["active_turn_id"], "first")
+        self.assertEqual(running["title"], initial["title"])
+        self.assertIsNone(running["last_response_id"])
+        self.dialog.interpret_release.set()
+        result = await self.wait_state(lambda state: state["turns"]["first"]["status"] == "completed")
+        finished = json.loads((await asyncio.wait_for(anext(stream), 2)).removeprefix("data: "))[0]
+        self.assertIsNone(finished["active_turn_id"])
+        self.assertEqual(finished["last_response_id"], result["state"]["messages"][-1]["id"])
+        self.assertEqual(finished["title"], initial["title"])
+        self.assertEqual(title_action(result["state"])["status"], "running")
+        await stream.aclose()
+
+    async def test_sidebar_does_not_report_success_for_interrupted_turn(self):
+        await self.start()
+        await self.service.cancel_turn(self.identifier, "first", "stop")
+        summary = (await self.service.list())[0]
+        self.assertIsNone(summary["active_turn_id"])
+        self.assertIsNone(summary["last_response_id"])

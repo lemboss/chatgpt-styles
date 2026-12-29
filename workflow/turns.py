@@ -144,9 +144,19 @@ def migrate(state):
     return state
 
 
+def conversation_status(state):
+    """Краткое состояние диалога для списка и открытой переписки."""
+    turns = state["turns"]
+    response = next((message["id"] for message in reversed(state["messages"])
+                     if message["role"] == "assistant" and message.get("status") == "completed"
+                     and turns.get(message.get("turn"), {}).get("status") == "completed"), None)
+    return {"active_turn_id": active_turn(state), "last_response_id": response}
+
+
 def public_state(state):
     """Проекция без идентификаторов внешних систем и технических ошибок."""
     result = migrate(deepcopy(state))
+    result.update(conversation_status(result))
     result["turns"] = {
         key: {"id": key, "status": item["status"]}
         for key, item in result["turns"].items()

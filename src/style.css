@@ -16,6 +16,7 @@ button { cursor: pointer; }
   --composer-surface: #fff;
   --text: #111;
   --muted: #777;
+  --conversation-unread: #176bc4;
   --line: rgba(0, 0, 0, .1);
   --hover: #f0f0f0;
   --bubble: #f3f3f3;
@@ -36,6 +37,7 @@ button { cursor: pointer; }
   --composer-surface: #292929;
   --text: #f5f5f5;
   --muted: #a4a4a4;
+  --conversation-unread: #79baff;
   --line: rgba(255, 255, 255, .12);
   --hover: #252525;
   --bubble: #303030;
@@ -96,11 +98,17 @@ button { cursor: pointer; }
 .link-symbol { width: 18px; flex: 0 0 18px; text-align: center; font-size: 18px; }
 .conversation-list { flex: 1; min-height: 0; margin-top: 22px; overflow-y: auto; }
 .history-title { margin: 0 10px 8px; color: var(--muted); font-size: 12px; font-weight: 600; transition: color .38s ease; }
-.conversation-item { width: 100%; min-height: 36px; display: flex; align-items: center; padding: 7px 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text); text-align: left; font-size: 14px; }
+.conversation-item { position: relative; width: 100%; min-height: 36px; display: flex; align-items: center; padding: 7px 34px 7px 10px; border: 0; border-radius: 9px; background: transparent; color: var(--text); text-align: left; font-size: 14px; }
 .conversation-item { transition: background .18s ease, color .18s ease; }
 .conversation-item:hover, .conversation-item--active { background: var(--hover); }
 .conversation-item--active { font-weight: 600; }
-.conversation-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.conversation-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.conversation-indicator { position: absolute; right: 12px; top: 50%; display: grid; place-items: center; width: 16px; height: 16px; transform: translateY(-50%); }
+.conversation-indicator--loading::before { content: ''; box-sizing: border-box; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--muted); border-right-color: var(--muted); border-radius: 50%; animation: conversation-spin .8s linear infinite; }
+.conversation-indicator--unread::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--conversation-unread); animation: conversation-unread-in .2s ease-out both; }
+@keyframes conversation-spin { to { transform: rotate(360deg); } }
+@keyframes conversation-unread-in { from { opacity: 0; transform: scale(.65); } to { opacity: 1; transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .conversation-indicator::before { animation: none; } }
 .sidebar-bottom { width: 236px; border-top: 1px solid var(--line); padding-top: 8px; transition: opacity .16s ease, border-color .38s ease; }
 .sidebar-note { margin: 8px 10px 0; color: var(--muted); font-size: 12px; transition: color .38s ease; }
 

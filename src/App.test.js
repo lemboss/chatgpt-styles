@@ -416,3 +416,146 @@ describe('Свободное уточнение', () => {
     view.unmount()
   })
 })
+
+describe('Индикаторы в списке диалогов', () => {
+  const first = { id: 'draft-7', title: 'Витрина заказов', phase: 'sources', version: 2, active_turn_id: null, last_response_id: null }
+  const second = { id: 'draft-8', title: 'Выручка', phase: 'sources', version: 1, active_turn_id: null, last_response_id: 'old-reply' }
+  const listStream = () => streams.find(stream => stream.url === '/api/drafts/events')
+  const row = (view, title) => view.findAll('[data-testid="conversation-item"]').find(item => item.text() === title)
+  const status = (view, title) => row(view, title).find('[data-testid="conversation-indicator"]').attributes('data-status')
+  const summary = (version, active_turn_id, last_response_id = null) => ({ ...first, version, active_turn_id, last_response_id })
+  const snapshot = (version, active_turn_id, last_response_id = null) => ({ type: 'snapshot', version, data: { state: {
+    title: first.title, phase: first.phase, progress: [], active_turn_id, last_response_id,
+    turns: active_turn_id ? { [active_turn_id]: { id: active_turn_id, status: 'active' } } : {},
+    messages: last_response_id ? [{ id: last_response_id, role: 'assistant', text: 'Укажите таблицу', status: 'completed' }] : [],
+  } } })
+
+  beforeEach(() => {
+    fetch.mockImplementation(async (url, options) => ({ ok: true, json: async () => url === '/api/drafts' && !options ? [{ ...first }, { ...second }] : { version: 3 } }))
+  })
+
+  it('показывает загрузку немедленно, сохраняет её при переключении и снимает точку только после снимка с ответом', async () => {
+    let accept
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [{ ...first }, { ...second }] }))
+    fetch.mockImplementationOnce(() => new Promise(resolve => { accept = resolve }))
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit(snapshot(2, null))
+    await view.get('textarea').setValue('Витрина по заказам')
+    await view.get('form').trigger('submit')
+    expect(status(view, first.title)).toBe('loading')
+    await row(view, second.title).trigger('click')
+    expect(status(view, first.title)).toBe('loading')
+    listStream().emit([summary(2, null), { ...second }])
+    await flushPromises()
+    expect(status(view, first.title)).toBe('loading')
+    accept({ ok: true, json: async () => ({ version: 3 }) })
+    await flushPromises()
+    listStream().emit([summary(3, 'turn-1'), { ...second }])
+    await flushPromises()
+    expect(status(view, first.title)).toBe('loading')
+    listStream().emit([summary(4, null, 'reply-1'), { ...second }])
+    await flushPromises()
+    expect(status(view, first.title)).toBe('unread')
+    expect(row(view, first.title).get('[data-testid="conversation-indicator"]').attributes('aria-label')).toBe('Новый ответ')
+    listStream().emit([summary(3, 'turn-1'), { ...second }])
+    await flushPromises()
+    expect(status(view, first.title)).toBe('unread')
+    await row(view, first.title).trigger('click')
+    streams.at(-1).emit(snapshot(3, 'turn-1'))
+    await flushPromises()
+    expect(status(view, first.title)).toBe('unread')
+    streams.at(-1).emit(snapshot(4, null, 'reply-1'))
+    await flushPromises()
+    expect(row(view, first.title).find('[data-testid="conversation-indicator"]').exists()).toBe(false)
+    expect(localStorage.getItem('mart-seen-response:draft-7')).toBe('reply-1')
+    view.unmount()
+  })
+
+  it('не переключает обратно в новый чат, если пользователь ушёл до создания черновика', async () => {
+    const view = mount(App)
+    await flushPromises()
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    let create
+    fetch.mockImplementationOnce(() => new Promise(resolve => { create = resolve }))
+    await view.get('textarea').setValue('Новая задача')
+    await view.get('form').trigger('submit')
+    await row(view, second.title).trigger('click')
+    create({ ok: true, json: async () => ({ id: 'draft-new', version: 0 }) })
+    await flushPromises()
+    expect(view.get('.topbar-title').text()).toBe(second.title)
+    expect(status(view, 'Новая витрина')).toBe('loading')
+    const [url, options] = fetch.mock.calls.at(-1)
+    expect(url).toBe('/api/drafts/draft-new/messages')
+    expect(JSON.parse(options.body).expected_version).toBe(0)
+    view.unmount()
+  })
+
+  it('не оставляет точку после завершения в видимом открытом диалоге', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit(snapshot(3, 'turn-1'))
+    await flushPromises()
+    expect(status(view, first.title)).toBe('loading')
+    streams[0].emit(snapshot(4, null, 'reply-1'))
+    await flushPromises()
+    expect(row(view, first.title).find('[data-testid="conversation-indicator"]').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('показывает непросмотренный ответ после перезагрузки и не помечает старую историю новой', async () => {
+    localStorage.setItem('mart-seen-response:draft-7', '')
+    localStorage.setItem('mart-active', second.id)
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [summary(4, null, 'reply-1'), { ...second }] }))
+    const view = mount(App)
+    await flushPromises()
+    expect(status(view, first.title)).toBe('unread')
+    expect(row(view, second.title).find('[data-testid="conversation-indicator"]').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('восстанавливает независимую загрузку из списка и снимает её без точки при отмене или ошибке', async () => {
+    const runningFirst = summary(3, 'turn-1')
+    const runningSecond = { ...second, version: 2, active_turn_id: 'turn-2' }
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [runningFirst, runningSecond] }))
+    const view = mount(App)
+    await flushPromises()
+    expect(status(view, first.title)).toBe('loading')
+    expect(status(view, second.title)).toBe('loading')
+    listStream().emit([summary(4, null), { ...runningSecond, version: 3, active_turn_id: null }])
+    await flushPromises()
+    expect(view.findAll('[data-testid="conversation-indicator"]')).toHaveLength(0)
+    view.unmount()
+  })
+
+  it('снимает оптимистическую загрузку, если сервер не принял сообщение', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit(snapshot(2, null))
+    await view.get('textarea').setValue('Витрина по заказам')
+    fetch.mockRejectedValueOnce(new Error('Нет соединения'))
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    expect(row(view, first.title).find('[data-testid="conversation-indicator"]').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('отмечает завершение в скрытой вкладке, пока пользователь не вернётся', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const view = mount(App)
+    try {
+      await flushPromises()
+      streams[0].emit(snapshot(3, 'turn-1'))
+      streams[0].emit(snapshot(4, null, 'reply-1'))
+      await flushPromises()
+      expect(status(view, first.title)).toBe('unread')
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(row(view, first.title).find('[data-testid="conversation-indicator"]').exists()).toBe(false)
+    } finally {
+      visibility.mockRestore()
+      view.unmount()
+    }
+  })
+})

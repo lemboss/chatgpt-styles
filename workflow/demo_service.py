@@ -20,7 +20,7 @@ from workflow.demo_storage import Conflict
 from workflow.operation_runner import CancellationReport, OperationRunner
 from workflow.turns import (
     CANCELLING, IN_FLIGHT, active, active_turn, add_action, add_tool, begin_turn,
-    cancellation_outcome, finish_turn, interrupt, model_action, now, public_state, queued_action, busy_resource,
+    cancellation_outcome, conversation_status, finish_turn, interrupt, model_action, now, public_state, queued_action, busy_resource,
 )
 
 
@@ -258,7 +258,8 @@ class DemoService:
 
     async def list(self):
         drafts = await self._drafts.list()
-        return [{"id": item["id"], "title": item["state"]["title"], "phase": item["state"]["phase"], "version": item["version"]} for item in drafts]
+        return [{"id": item["id"], "title": item["state"]["title"], "phase": item["state"]["phase"],
+                 "version": item["version"], **conversation_status(item["state"])} for item in drafts]
 
     async def snapshot(self, identifier):
         return linked(await self._drafts.load(identifier))
