@@ -559,3 +559,164 @@ describe('Индикаторы в списке диалогов', () => {
     }
   })
 })
+
+describe('Плавное переключение диалогов', () => {
+  const snapshot = (version, text) => ({ type: 'snapshot', version, data: { state: {
+    phase: 'sources', messages: [{ id: 'm1', role: 'assistant', text }], progress: [],
+  } } })
+
+  beforeEach(() => {
+    fetch.mockImplementation(async () => ({ ok: true, json: async () => [
+      { id: 'draft-7', title: 'Витрина заказов', phase: 'sources', version: 2 },
+      { id: 'draft-8', title: 'Выручка', phase: 'sources', version: 1 },
+    ] }))
+  })
+
+  it('при выборе новой витрины открывает отдельную сцену с приветствием', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit(snapshot(2, 'Первый диалог'))
+    await flushPromises()
+    const previous = view.get('.chat-stage').element
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    expect(view.get('.chat-stage').element).not.toBe(previous)
+    expect(view.get('.welcome').text()).toBe('Опишите задачу и источники витрины')
+    expect(view.find('.message-list').exists()).toBe(false)
+    expect(view.find('.chat-opening').exists()).toBe(false)
+    expect(view.get('.chat-stage').attributes('aria-busy')).toBe('false')
+    view.unmount()
+  })
+
+  it('показывает загрузку вместо приветствия и не перезапускает переход при SSE-обновлениях', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit(snapshot(2, 'Первый диалог'))
+    await flushPromises()
+    const previous = view.get('.chat-stage').element
+    await view.findAll('[data-testid="conversation-item"]')[1].trigger('click')
+    const current = view.get('.chat-stage').element
+    expect(current).not.toBe(previous)
+    expect(view.get('.chat-stage').attributes('aria-busy')).toBe('true')
+    expect(view.find('.welcome').exists()).toBe(false)
+    expect(view.find('.chat-opening').exists()).toBe(true)
+    await view.get('textarea').setValue('Вопрос')
+    expect(view.get('[data-testid="send"]').attributes('disabled')).toBeDefined()
+    streams.at(-1).emit(snapshot(1, 'Второй диалог'))
+    await flushPromises()
+    expect(view.get('.chat-stage').element).toBe(current)
+    expect(view.get('.assistant-message').text()).toBe('Второй диалог')
+    expect(view.find('.chat-opening').exists()).toBe(false)
+    expect(view.get('[data-testid="send"]').attributes('disabled')).toBeUndefined()
+    streams.at(-1).emit(snapshot(2, 'Обновлённый ответ'))
+    await flushPromises()
+    expect(view.get('.chat-stage').element).toBe(current)
+    expect(view.get('.assistant-message').text()).toBe('Обновлённый ответ')
+    view.unmount()
+  })
+
+  it('при быстром переключении не показывает поздний снимок предыдущего диалога', async () => {
+    const view = mount(App)
+    await flushPromises()
+    const first = streams[0]
+    await view.findAll('[data-testid="conversation-item"]')[1].trigger('click')
+    const second = streams.at(-1)
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    first.emit(snapshot(2, 'Старый ответ'))
+    second.emit(snapshot(1, 'Запоздалый ответ'))
+    await flushPromises()
+    expect(view.find('.welcome').exists()).toBe(true)
+    expect(view.find('.message-list').exists()).toBe(false)
+    expect(view.find('.chat-opening').exists()).toBe(false)
+    view.unmount()
+  })
+})
+
+describe('Файлы в сообщении', () => {
+  const uploads = []
+  class Upload {
+    constructor() { this.upload = {}; uploads.push(this) }
+    open(method, url) { this.method = method; this.url = url }
+    setRequestHeader() {}
+    send(file) { this.file = file }
+    abort() { this.onabort?.() }
+    progress(loaded, total) { this.upload.onprogress({ lengthComputable: true, loaded, total }) }
+    complete(id = 'file-id') {
+      this.status = 200
+      this.response = { id, name: this.file.name, size: this.file.size, extension: '.txt', truncated: false }
+      this.onload()
+    }
+  }
+  async function attach(view, ...files) {
+    const input = view.get('[data-testid="attachment-input"]')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: files })
+    await input.trigger('change')
+    await flushPromises()
+  }
+  beforeEach(() => {
+    uploads.length = 0
+    vi.stubGlobal('XMLHttpRequest', Upload)
+  })
+
+  it('показывает прогресс и извлечение текста, отправляет файл без сообщения', async () => {
+    fetch.mockImplementation(async (url, options) => ({ ok: true, json: async () => url === '/api/drafts' && !options ? [] : url === '/api/drafts' ? { id: 'draft-new', version: 0 } : { version: 1 } }))
+    const view = mount(App)
+    await flushPromises()
+    await attach(view, new File(['orders'], 'schema.txt', { type: 'text/plain' }))
+    expect(view.get('[data-testid="attachment-card"]').text()).toContain('Загрузка 0%')
+    expect(view.get('[data-testid="send"]').attributes('disabled')).toBeDefined()
+    uploads[0].progress(3, 6)
+    await flushPromises()
+    expect(view.get('[data-testid="attachment-card"]').text()).toContain('50%')
+    uploads[0].progress(6, 6)
+    await flushPromises()
+    expect(view.get('[data-testid="attachment-card"]').text()).toContain('Читаем файл')
+    uploads[0].complete()
+    await flushPromises()
+    expect(view.get('[data-testid="send"]').attributes('disabled')).toBeUndefined()
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const [url, options] = fetch.mock.calls.at(-1)
+    expect(url).toBe('/api/drafts/draft-new/messages')
+    expect(JSON.parse(options.body)).toMatchObject({ text: '', attachment_ids: ['file-id'] })
+    expect(view.find('[data-testid="attachment-card"]').exists()).toBe(false)
+    const connection = streams.find(stream => stream.url === '/api/drafts/draft-new/events')
+    connection.emit({ type: 'snapshot', version: 1, data: { state: { phase: 'sources', messages: [{ id: 'turn1', role: 'user', text: '', status: 'pending', attachments: [{ id: 'file-id', name: 'schema.txt', size: 6, extension: '.txt', truncated: false }] }], progress: [] } } })
+    await flushPromises()
+    expect(view.get('[data-testid="user-message"]').get('[data-testid="attachment-card"]').text()).toContain('schema.txt')
+    view.unmount()
+  })
+
+  it('не прикрепляет неподдерживаемые файлы и отменяет удалённую загрузку', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], progress: [] } } })
+    await flushPromises()
+    await attach(view, new File(['x'], 'script.exe'), new File(['orders'], 'schema.txt'))
+    expect(uploads).toHaveLength(1)
+    expect(view.get('.error-message').text()).toContain('формат не поддерживается')
+    const abort = vi.spyOn(uploads[0], 'abort')
+    await view.get('[aria-label="Удалить schema.txt"]').trigger('click')
+    expect(abort).toHaveBeenCalledOnce()
+    expect(view.find('[data-testid="attachment-card"]').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('не переносит вложение в другой открытый диалог при завершении загрузки', async () => {
+    fetch.mockImplementation(async url => ({ ok: true, json: async () => url === '/api/drafts' ? [
+      { id: 'draft-7', title: 'Витрина заказов', phase: 'sources', version: 2 },
+      { id: 'draft-8', title: 'Выручка', phase: 'sources', version: 1 },
+    ] : {} }))
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], progress: [] } } })
+    await flushPromises()
+    await attach(view, new File(['orders'], 'schema.txt'))
+    await view.findAll('[data-testid="conversation-item"]')[1].trigger('click')
+    uploads[0].complete()
+    await flushPromises()
+    expect(view.find('[data-testid="attachment-card"]').exists()).toBe(false)
+    await view.findAll('[data-testid="conversation-item"]')[0].trigger('click')
+    expect(view.get('[data-testid="attachment-card"]').text()).toContain('schema.txt')
+    view.unmount()
+  })
+})

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 
+from workflow.attachments import metadata
 from workflow.clarifications import restore
 
 
@@ -157,6 +158,9 @@ def public_state(state):
     """Проекция без идентификаторов внешних систем и технических ошибок."""
     result = migrate(deepcopy(state))
     result.update(conversation_status(result))
+    for message in result["messages"]:
+        if "attachments" in message:
+            message["attachments"] = [metadata(item) for item in message["attachments"]]
     result["turns"] = {
         key: {"id": key, "status": item["status"]}
         for key, item in result["turns"].items()

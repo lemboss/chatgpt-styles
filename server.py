@@ -5,11 +5,13 @@ import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import unquote
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from workflow.attachments import AttachmentError, AttachmentStore, MAX_BYTES, MAX_FILES
 from workflow.cancellation_events import CancelTurnRequested
 from workflow.dialog_config import dialog
 from workflow.demo_service import DemoService, MockTools, TurnNotFound
@@ -23,7 +25,8 @@ class Message(BaseModel):
     model_config = ConfigDict(extra="forbid")
     event_id: str = Field(min_length=1)
     expected_version: int = Field(ge=0)
-    text: str = Field(min_length=1)
+    text: str = Field(default="", max_length=50_000)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=MAX_FILES)
 
 
 class Command(BaseModel):
@@ -124,17 +127,47 @@ def basics(app, service):
         return StreamingResponse(stream_drafts(service), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def writes(app, service):
+def attachment_routes(app, attachments):
+    @app.post("/api/attachments")
+    async def upload(request: Request, x_file_name: str = Header(...)):
+        length = request.headers.get("content-length")
+        if length and length.isdecimal() and int(length) > MAX_BYTES:
+            raise HTTPException(413, "Файл больше 10 МиБ")
+        try:
+            name = unquote(x_file_name, errors="strict")
+            async with asyncio.timeout(35):
+                return await attachments.upload(name, request.stream())
+        except AttachmentError as error:
+            raise HTTPException(error.status, str(error))
+        except UnicodeError:
+            raise HTTPException(422, "Недопустимое имя файла")
+        except TimeoutError:
+            raise HTTPException(408, "Загрузка файла заняла слишком много времени")
+
+    @app.delete("/api/attachments/{identifier}")
+    async def remove(identifier: str):
+        attachments.remove(identifier)
+        return {"status": "ok"}
+
+
+def writes(app, service, attachments):
     @app.post("/api/drafts/{identifier}/messages")
     async def message(identifier: str, payload: Message):
         try:
-            receipt = await service.receive(identifier, payload.event_id, payload.expected_version, payload.text)
+            files = []
+            if payload.attachment_ids:
+                document = await service.snapshot(identifier)
+                prior = next((item for item in document["state"]["messages"] if item["id"] == payload.event_id and item["role"] == "user"), {})
+                files = attachments.resolve(payload.attachment_ids, prior.get("attachments", []))
+            receipt = await service.receive(identifier, payload.event_id, payload.expected_version, payload.text, files)
             await service.schedule_message(identifier, payload.event_id)
             return {"event_id": payload.event_id, **receipt}
         except FileNotFoundError:
             raise HTTPException(404, "Draft was not found")
         except Conflict:
             raise HTTPException(409, "Draft version has changed")
+        except AttachmentError as error:
+            raise HTTPException(error.status, str(error))
         except ValueError as error:
             raise HTTPException(422, str(error))
 
@@ -173,7 +206,7 @@ def writes(app, service):
             raise HTTPException(422, str(error))
 
 
-def create_app(service=None):
+def create_app(service=None, attachments=None):
     service = service or DemoService(FileDrafts(os.getenv("MART_DATA_DIR", "data/drafts")), dialog(Path(__file__).with_name("config.yaml")), MockTools())
 
     @asynccontextmanager
@@ -185,8 +218,10 @@ def create_app(service=None):
             await service.close()
 
     app = FastAPI(lifespan=lifespan)
+    attachments = attachments or AttachmentStore()
     basics(app, service)
-    writes(app, service)
+    attachment_routes(app, attachments)
+    writes(app, service, attachments)
 
     @app.get("/api/drafts/{identifier}")
     async def snapshot(identifier: str):

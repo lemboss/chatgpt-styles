@@ -1,11 +1,17 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import AttachmentCard from './AttachmentCard.vue'
+import { FILE_ACCEPT, useAttachments } from './attachments.js'
 
 const theme = ref(localStorage.getItem('chat-theme') || 'light')
 const conversations = ref([])
 const pendingRequests = reactive(new Map())
 const seenResponses = reactive(new Map())
 const current = ref('')
+const attachments = useAttachments(current)
+const attachmentFiles = attachments.files
+const attachmentPending = attachments.pending
+const fileInput = ref(null)
 const state = ref(null)
 const version = ref(0)
 const draft = ref('')
@@ -33,6 +39,7 @@ const activity = computed(() => {
 })
 const hasContent = computed(() => messages.value.length > 0 || progress.value.length > 0 || Boolean(Object.keys(state.value?.tables ?? {}).length))
 const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
+const openingConversation = computed(() => Boolean(current.value) && !state.value)
 const activeTurn = computed(() => {
   const turns = state.value?.turns
   if (turns) {
@@ -44,7 +51,7 @@ const activeTurn = computed(() => {
   return state.value?.pending?.turn || messages.value.find(message => message.role === 'user' && message.status === 'pending')?.id || acceptedTurn.value
 })
 const stoppingCurrent = computed(() => Boolean(activeTurn.value) && stopping.value === `${current.value}/${activeTurn.value}`)
-const locked = computed(() => sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(activeTurn.value) || Boolean(selected.value?.active_turn_id) || pendingRequests.has(current.value))
+const locked = computed(() => openingConversation.value || sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(activeTurn.value) || Boolean(selected.value?.active_turn_id) || pendingRequests.has(current.value))
 const clarification = computed(() => state.value?.clarification)
 const reasons = computed(() => clarification.value?.reasons ?? [])
 const lastUser = computed(() => messages.value.findLast(message => message.role === 'user'))
@@ -205,14 +212,24 @@ async function request(path, body, refresh = true) {
   const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   if (!response.ok) {
     if (response.status === 409 && refresh && path.startsWith(`/api/drafts/${current.value}/`)) open(current.value)
-    throw new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : 'Не удалось сохранить действие')
+    const detail = await response.json().catch(() => ({}))
+    throw new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : typeof detail.detail === 'string' ? detail.detail : 'Не удалось сохранить действие')
   }
   return response.json()
 }
 
+function selectFiles(event) {
+  const files = [...event.target.files]
+  event.target.value = ''
+  if (!files.length) return
+  error.value = attachments.add(files)
+}
+
 async function send() {
   const text = draft.value.trim()
-  if (!text || locked.value) return
+  const files = attachmentFiles.value
+  const attachmentIds = files.map(file => file.id)
+  if ((!text && !attachmentIds.length) || locked.value || attachmentPending.value) return
   sending.value = true
   error.value = ''
   let draftId = current.value
@@ -223,13 +240,17 @@ async function send() {
       const response = await request('/api/drafts', {})
       draftId = response.id
       expectedVersion = response.version
+      attachments.move('', draftId, files)
       updateChat({ id: draftId, title: 'Новая витрина', phase: 'sources', version: response.version, active_turn_id: null, last_response_id: null })
       if (navigation === startedNavigation) open(draftId)
     }
     const id = crypto.randomUUID()
     if (current.value === draftId) waiting.value = id
     beginRequest(draftId)
-    const receipt = await request(`/api/drafts/${draftId}/messages`, { event_id: id, expected_version: expectedVersion, text })
+    const body = { event_id: id, expected_version: expectedVersion, text }
+    if (attachmentIds.length) body.attachment_ids = attachmentIds
+    const receipt = await request(`/api/drafts/${draftId}/messages`, body)
+    attachments.consume(draftId, attachmentIds)
     acceptRequest(draftId, receipt)
     if (current.value !== draftId) return
     if (!state.value?.turns?.[id]) acceptedTurn.value = id
@@ -257,7 +278,7 @@ async function retry(message) {
   try {
     const receipt = message.retry_reply
       ? await request(`/api/drafts/${draftId}/turns/${encodeURIComponent(message.id)}/retry-reply`, { event_id: crypto.randomUUID(), expected_version: version.value })
-      : await request(`/api/drafts/${draftId}/messages`, { event_id: message.id, expected_version: version.value, text: message.text })
+      : await request(`/api/drafts/${draftId}/messages`, { event_id: message.id, expected_version: version.value, text: message.text, ...(message.attachments?.length ? { attachment_ids: message.attachments.map(file => file.id) } : {}) })
     acceptRequest(draftId, receipt)
     if (current.value !== draftId) return
     if (message.retry_reply) {
@@ -355,6 +376,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  attachments.dispose()
   document.removeEventListener('visibilitychange', markViewed)
   stream?.close()
   draftsStream?.close()
@@ -393,78 +415,88 @@ onBeforeUnmount(() => {
         <span v-if="state" class="demo-badge">{{ state.phase }}</span>
       </header>
 
-      <div class="chat-stage" :class="{ 'chat-stage--empty': !hasContent }">
-        <div v-if="!hasContent" class="welcome"><h1>Опишите задачу и источники витрины</h1></div>
-        <div v-else :key="current" ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
-          <div class="message-column">
-            <article v-for="message in messages" :key="message.id" class="message" :class="`message--${message.role}`" :data-testid="`${message.role}-message`">
-              <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}<button v-if="message.status === 'error' && (!message.retry_reply || (clarification?.turn === message.id && lastUser?.id === message.id))" type="button" class="retry-button" :disabled="locked" @click="retry(message)">{{ message.retry_reply ? 'Повторить генерацию' : 'Повторить разбор' }}</button></div>
-              <div v-else class="assistant-turn">
-                <div class="assistant-message">{{ message.text }}</div>
-                <section v-if="currentQuestion(message) && keyTable" class="question-panel" aria-label="Выбор ключа">
-                  <p class="question-help">Выберите поле таблицы {{ keyTable }}. Для составного ключа введите поля через запятую.</p>
-                  <div class="question-options" role="group" aria-label="Возможные ключи"><button v-for="(name, index) in keyOptions" :key="name" type="button" class="question-option" :data-testid="index === 0 ? 'key-suggestion' : undefined" :disabled="locked" @click="saveKey(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
-                  <div class="question-custom"><input v-model="key" aria-label="Поля ключа" placeholder="Другой ответ"><button type="button" class="question-submit" :disabled="locked || !key.trim()" @click="saveKey(key)">Отправить</button></div>
-                </section>
-                <section v-if="currentQuestion(message) && subscriptionTable" class="question-panel" aria-label="Выбор подписки">
-                  <p class="question-help">Варианты для {{ subscriptionTable }} — предположения. Проверьте название перед выбором.</p>
-                  <div class="question-options" role="group" aria-label="Возможные названия подписки"><button v-for="name in subscriptionOptions" :key="name" type="button" class="question-option" :disabled="locked" @click="saveSubscription(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
-                  <div class="question-custom"><input v-model="subscription" aria-label="Название подписки" placeholder="Другой ответ"><button type="button" class="question-submit" data-testid="subscription-save" :disabled="locked || !subscription.trim()" @click="saveSubscription(subscription)">Отправить</button></div>
-                </section>
-                <section v-if="sources(message) && Object.keys(sources(message)).length" class="sources-section" aria-label="Сведения об источниках">
-                  <button type="button" class="disclosure-toggle sources-toggle" data-testid="sources-toggle" :aria-expanded="Boolean(sourcesOpen[message.id])" :aria-controls="`sources-${message.id}`" @click="sourcesOpen[message.id] = !sourcesOpen[message.id]"><span>Сведения об источниках</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
-                  <div :id="`sources-${message.id}`" class="sources-body" data-testid="sources-body" :hidden="!sourcesOpen[message.id]">
-                    <div v-for="(table, name) in sources(message)" :key="name" class="source-table">
-                      <strong>{{ table.schema || 'Схема не указана' }}.{{ name }}</strong>
-                      <p>Поля: {{ Object.entries(table.attributes).map(([field, type]) => `${field} ${type}`).join(', ') || 'не указаны' }}</p>
-                      <p>Ключ: {{ table.keys.join(', ') || 'не указан' }}</p>
-                      <p>Партиция: {{ table.partition || 'не указана' }} · Подписка: {{ table.subscription || 'не указана' }}</p>
-                      <p v-if="Object.keys(table.relations).length">Связи: {{ Object.entries(table.relations).map(([name, condition]) => `${name}: ${condition}`).join('; ') }}</p>
-                    </div>
+      <div class="chat-viewport">
+        <Transition name="chat-switch" @before-leave="element => element.inert = true" @before-enter="element => element.inert = false" @after-enter="scroll">
+          <div :key="current" class="chat-stage" :class="{ 'chat-stage--empty': !openingConversation && !hasContent }" :aria-busy="openingConversation">
+            <div v-if="openingConversation" class="chat-opening" role="status" aria-label="Загружаем диалог"><span aria-hidden="true" class="chat-opening-spinner"></span></div>
+            <div v-else-if="!hasContent" class="welcome"><h1>Опишите задачу и источники витрины</h1></div>
+            <div v-else ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
+              <div class="message-column">
+                <article v-for="message in messages" :key="message.id" class="message" :class="`message--${message.role}`" :data-testid="`${message.role}-message`">
+                  <div v-if="message.role === 'user'" class="user-bubble"><div v-if="message.attachments?.length" class="attachment-list attachment-list--sent"><AttachmentCard v-for="file in message.attachments" :key="file.id" :file="file" /></div><span v-if="message.text">{{ message.text }}</span><button v-if="message.status === 'error' && (!message.retry_reply || (clarification?.turn === message.id && lastUser?.id === message.id))" type="button" class="retry-button" :disabled="locked" @click="retry(message)">{{ message.retry_reply ? 'Повторить генерацию' : 'Повторить разбор' }}</button></div>
+                  <div v-else class="assistant-turn">
+                    <div class="assistant-message">{{ message.text }}</div>
+                    <section v-if="currentQuestion(message) && keyTable" class="question-panel" aria-label="Выбор ключа">
+                      <p class="question-help">Выберите поле таблицы {{ keyTable }}. Для составного ключа введите поля через запятую.</p>
+                      <div class="question-options" role="group" aria-label="Возможные ключи"><button v-for="(name, index) in keyOptions" :key="name" type="button" class="question-option" :data-testid="index === 0 ? 'key-suggestion' : undefined" :disabled="locked" @click="saveKey(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
+                      <div class="question-custom"><input v-model="key" aria-label="Поля ключа" placeholder="Другой ответ"><button type="button" class="question-submit" :disabled="locked || !key.trim()" @click="saveKey(key)">Отправить</button></div>
+                    </section>
+                    <section v-if="currentQuestion(message) && subscriptionTable" class="question-panel" aria-label="Выбор подписки">
+                      <p class="question-help">Варианты для {{ subscriptionTable }} — предположения. Проверьте название перед выбором.</p>
+                      <div class="question-options" role="group" aria-label="Возможные названия подписки"><button v-for="name in subscriptionOptions" :key="name" type="button" class="question-option" :disabled="locked" @click="saveSubscription(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
+                      <div class="question-custom"><input v-model="subscription" aria-label="Название подписки" placeholder="Другой ответ"><button type="button" class="question-submit" data-testid="subscription-save" :disabled="locked || !subscription.trim()" @click="saveSubscription(subscription)">Отправить</button></div>
+                    </section>
+                    <section v-if="sources(message) && Object.keys(sources(message)).length" class="sources-section" aria-label="Сведения об источниках">
+                      <button type="button" class="disclosure-toggle sources-toggle" data-testid="sources-toggle" :aria-expanded="Boolean(sourcesOpen[message.id])" :aria-controls="`sources-${message.id}`" @click="sourcesOpen[message.id] = !sourcesOpen[message.id]"><span>Сведения об источниках</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
+                      <div :id="`sources-${message.id}`" class="sources-body" data-testid="sources-body" :hidden="!sourcesOpen[message.id]">
+                        <div v-for="(table, name) in sources(message)" :key="name" class="source-table">
+                          <strong>{{ table.schema || 'Схема не указана' }}.{{ name }}</strong>
+                          <p>Поля: {{ Object.entries(table.attributes).map(([field, type]) => `${field} ${type}`).join(', ') || 'не указаны' }}</p>
+                          <p>Ключ: {{ table.keys.join(', ') || 'не указан' }}</p>
+                          <p>Партиция: {{ table.partition || 'не указана' }} · Подписка: {{ table.subscription || 'не указана' }}</p>
+                          <p v-if="Object.keys(table.relations).length">Связи: {{ Object.entries(table.relations).map(([name, condition]) => `${name}: ${condition}`).join('; ') }}</p>
+                        </div>
+                      </div>
+                      <button v-if="currentQuestion(message) && !state.confirmed && requires('CONFIRM_SOURCES')" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
+                    </section>
                   </div>
-                  <button v-if="currentQuestion(message) && !state.confirmed && requires('CONFIRM_SOURCES')" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
+                  <div v-if="message.role === 'user' && (message.status === 'interrupted' || state?.turns?.[message.id]?.status === 'interrupted')" class="cancellation-status" data-testid="interrupted-turn">
+                    <span>Ответ прерван</span>
+                    <span v-for="item in cancellationActions(message)" :key="item.id" data-testid="cancel-outcome">{{ cancellationLabel(item) }}</span>
+                  </div>
+                  <p v-if="message.role === 'assistant' && message.status === 'interrupted'" class="cancellation-status">Ответ прерван</p>
+                  <section v-if="message.role === 'user' && actions(message).length" class="progress-section" :aria-label="action(message)">
+                    <button type="button" class="disclosure-toggle progress-toggle" data-testid="progress-toggle" :aria-expanded="Boolean(progressOpen[message.id])" :aria-controls="`progress-${message.id}`" @click="progressOpen[message.id] = !progressOpen[message.id]"><span>{{ action(message) }}</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
+                    <ol :id="`progress-${message.id}`" class="progress-steps" data-testid="progress-body" :hidden="!progressOpen[message.id]"><li v-for="(item, index) in actions(message)" :key="index">{{ item.text }}</li></ol>
+                  </section>
+                </article>
+                <section v-if="state?.profile" class="result-card">
+                  <h2>Отчёт профилирования</h2><p>{{ state.profile.summary }}</p>
+                  <button v-if="!state.profile_accepted" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'continue_profile', artifact_id: state.profile.id })">Продолжить</button>
                 </section>
+                <section v-if="state?.prototype" class="result-card">
+                  <h2>Алгоритм</h2><p>{{ state.prototype.algorithm }}</p>
+                  <div v-if="!state.algorithm_accepted" class="choice-list">
+                    <button type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'accept_algorithm', artifact_id: state.prototype.id })">Принять алгоритм</button>
+                    <input v-model="revision" aria-label="Правка алгоритма" placeholder="Опишите правку">
+                    <button type="button" class="choice-option" :disabled="locked || !revision.trim()" @click="command({ intent: 'revise_algorithm', artifact_id: state.prototype.id, revision }); revision = ''">Исправить</button>
+                  </div>
+                </section>
+                <section v-if="state?.phase === 'assembly' && !state.target" class="result-card">
+                  <h2>Имя целевой таблицы</h2>
+                  <input v-model="target" aria-label="Имя целевой таблицы" placeholder="Например, mart_orders">
+                  <button type="button" class="choice-option" :disabled="locked || !target.trim()" @click="command({ target }); target = ''">Сохранить имя</button>
+                </section>
+                <section v-if="state?.result" class="result-card"><h2>Витрина готова</h2><p>{{ state.result.summary }}: {{ state.result.target }}</p></section>
               </div>
-              <div v-if="message.role === 'user' && (message.status === 'interrupted' || state?.turns?.[message.id]?.status === 'interrupted')" class="cancellation-status" data-testid="interrupted-turn">
-                <span>Ответ прерван</span>
-                <span v-for="item in cancellationActions(message)" :key="item.id" data-testid="cancel-outcome">{{ cancellationLabel(item) }}</span>
-              </div>
-              <p v-if="message.role === 'assistant' && message.status === 'interrupted'" class="cancellation-status">Ответ прерван</p>
-              <section v-if="message.role === 'user' && actions(message).length" class="progress-section" :aria-label="action(message)">
-                <button type="button" class="disclosure-toggle progress-toggle" data-testid="progress-toggle" :aria-expanded="Boolean(progressOpen[message.id])" :aria-controls="`progress-${message.id}`" @click="progressOpen[message.id] = !progressOpen[message.id]"><span>{{ action(message) }}</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
-                <ol :id="`progress-${message.id}`" class="progress-steps" data-testid="progress-body" :hidden="!progressOpen[message.id]"><li v-for="(item, index) in actions(message)" :key="index">{{ item.text }}</li></ol>
-              </section>
-            </article>
-            <section v-if="state?.profile" class="result-card">
-              <h2>Отчёт профилирования</h2><p>{{ state.profile.summary }}</p>
-              <button v-if="!state.profile_accepted" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'continue_profile', artifact_id: state.profile.id })">Продолжить</button>
-            </section>
-            <section v-if="state?.prototype" class="result-card">
-              <h2>Алгоритм</h2><p>{{ state.prototype.algorithm }}</p>
-              <div v-if="!state.algorithm_accepted" class="choice-list">
-                <button type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'accept_algorithm', artifact_id: state.prototype.id })">Принять алгоритм</button>
-                <input v-model="revision" aria-label="Правка алгоритма" placeholder="Опишите правку">
-                <button type="button" class="choice-option" :disabled="locked || !revision.trim()" @click="command({ intent: 'revise_algorithm', artifact_id: state.prototype.id, revision }); revision = ''">Исправить</button>
-              </div>
-            </section>
-            <section v-if="state?.phase === 'assembly' && !state.target" class="result-card">
-              <h2>Имя целевой таблицы</h2>
-              <input v-model="target" aria-label="Имя целевой таблицы" placeholder="Например, mart_orders">
-              <button type="button" class="choice-option" :disabled="locked || !target.trim()" @click="command({ target }); target = ''">Сохранить имя</button>
-            </section>
-            <section v-if="state?.result" class="result-card"><h2>Витрина готова</h2><p>{{ state.result.summary }}: {{ state.result.target }}</p></section>
+            </div>
+            <div class="composer-area">
+              <p v-if="error" class="error-message" role="alert">{{ error }}</p>
+              <p v-if="stoppingCurrent" class="cancellation-status" role="status">Останавливаем…</p>
+              <form class="composer" @submit.prevent="send">
+                <div v-if="attachmentFiles.length" class="attachment-list attachment-list--composer"><AttachmentCard v-for="file in attachmentFiles" :key="file.key" :file="file" :removable="!sending" @remove="attachments.remove(file)" /></div>
+                <div class="composer-row">
+                  <input ref="fileInput" class="attachment-input" type="file" :accept="FILE_ACCEPT" multiple data-testid="attachment-input" @change="selectFiles">
+                  <button type="button" class="attach-button" aria-label="Прикрепить файлы" title="Прикрепить файлы (до 10 МиБ каждый)" data-testid="attach" :disabled="openingConversation || sending || attachmentFiles.length >= 5" @click="fileInput?.click()">＋</button>
+                  <textarea v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="2" @keydown.enter.exact.prevent="send"></textarea>
+                  <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
+                  <button v-else class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || locked">↑</button>
+                </div>
+              </form>
+              <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>
+            </div>
           </div>
-        </div>
-        <div class="composer-area">
-          <p v-if="error" class="error-message" role="alert">{{ error }}</p>
-          <p v-if="stoppingCurrent" class="cancellation-status" role="status">Останавливаем…</p>
-          <form class="composer" @submit.prevent="send">
-            <textarea v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="2" @keydown.enter.exact.prevent="send"></textarea>
-            <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
-            <button v-else class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="!draft.trim() || locked">↑</button>
-          </form>
-          <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>
-        </div>
+        </Transition>
       </div>
     </main>
   </div>

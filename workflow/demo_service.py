@@ -12,6 +12,7 @@ from hashlib import sha256
 from typing import final
 from uuid import uuid4
 
+from workflow.attachments import metadata
 from workflow.cancellation_events import OperationCancellationReported
 from workflow.clarifications import activity, gaps, reason, requires, restore
 from workflow.demo_model import ChatTitle, Reply, structured
@@ -24,13 +25,18 @@ from workflow.turns import (
 )
 
 
-def grounded(proposal, text, state):
+def grounded(proposal, text, state, attachments=()):
     proposal = deepcopy(proposal)
-    explicit = bool(re.search(r"\b(таблиц\w*|источник\w*|table|tables|source\w*)\b", text, re.IGNORECASE)) or requires(state, "MISSING_TABLE")
+    evidence = "\n".join([text, *(item["text"] for item in attachments)])
+    explicit = bool(re.search(r"\b(таблиц\w*|источник\w*|table|tables|source\w*)\b", evidence, re.IGNORECASE)) or requires(state, "MISSING_TABLE")
     literal = structured(text) is not None
     names = set(state["tables"])
-    names.update(fact["table"] for fact in proposal.get("facts", []) if explicit and mentioned(text, fact["table"]))
-    proposal["facts"] = [fact for fact in proposal.get("facts", []) if allowed(fact, text, names, explicit, literal)]
+    names.update(fact["table"] for fact in proposal.get("facts", []) if explicit and mentioned(evidence, fact["table"]))
+    if attachments:
+        # Документ — только источник сведений: не может подтвердить этап, удалить факты или запустить команду.
+        proposal.update(intent="", target="", depth=None, artifact_id="", revision="")
+        proposal["facts"] = [fact for fact in proposal.get("facts", []) if fact.get("operation", "upsert") == "upsert"]
+    proposal["facts"] = [fact for fact in proposal.get("facts", []) if allowed(fact, evidence, names, explicit, literal and not attachments)]
     proposal["description"] = description(proposal, text, state, literal)
     return proposal
 
@@ -288,10 +294,11 @@ class DemoService:
                 if attempt == 4:
                     raise
 
-    async def receive(self, identifier, turn, expected, text):
-        if not text.strip():
+    async def receive(self, identifier, turn, expected, text, attachments=()):
+        if not text.strip() and not attachments:
             raise ValueError("Message cannot be empty")
-        fingerprint = sha256(text.encode()).hexdigest()
+        content = json.dumps([text, [item["id"] for item in attachments]], ensure_ascii=False) if attachments else text
+        fingerprint = sha256(content.encode()).hexdigest()
 
         def change(document):
             receipt = duplicate(document, turn, fingerprint)
@@ -316,10 +323,13 @@ class DemoService:
             add_action(state, str(uuid4()), turn, "model", fingerprint)
             if not any(message["role"] == "user" for message in state["messages"]):
                 add_action(state, str(uuid4()), turn, "title", fingerprint)
-            state["messages"].append({"id": turn, "role": "user", "text": text, "status": "pending"})
+            message = {"id": turn, "role": "user", "text": text, "status": "pending"}
+            if attachments:
+                message["attachments"] = deepcopy(attachments)
+            state["messages"].append(message)
             state["activity"] = "Разбираю сообщение"
             state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-            return Change(state, [{"type": "user_message", "data": {"id": turn, "text": text}}],
+            return Change(state, [{"type": "user_message", "data": {"id": turn, "text": text, "attachments": [metadata(item) for item in attachments]}}],
                           [record(identifier, turn, state["phase"], "message_received", "saved")], turn, fingerprint)
 
         saved = await self._change(identifier, change)
@@ -381,7 +391,8 @@ class DemoService:
 
     async def _generate_title(self, identifier, action_id):
         async def invoke(state, item):
-            text = user_message(state, item["turn"])["text"]
+            message = user_message(state, item["turn"])
+            text = message["text"] or "Вложения: " + ", ".join(item["name"] for item in message.get("attachments", []))
             return ChatTitle(title=await self._dialog.generate_title(text)).title
 
         work = await self._begin(identifier, action_id, invoke)
@@ -461,7 +472,7 @@ class DemoService:
                               [record(identifier, turn, state["phase"], "model_result", "outdated", action_id, code="MODEL_CONTEXT_CHANGED")])
             message["status"] = "done"
             item["status"] = "succeeded"
-            decision = decide(state, grounded(proposal, message["text"], state), turn)
+            decision = decide(state, grounded(proposal, message["text"], state, message.get("attachments", [])), turn)
             if decision["state"] is state:
                 decision = rejected_proposal(state, decision["code"], turn)
             apply_next(decision, turn, action_id)

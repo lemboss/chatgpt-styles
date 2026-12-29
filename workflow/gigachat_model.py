@@ -8,7 +8,7 @@ from typing import final
 
 from gigachat import GigaChat
 
-from workflow.demo_model import ChatTitle, Proposal, Reply, TITLE_INSTRUCTIONS, prompt, reply_prompt, structured
+from workflow.demo_model import ChatTitle, Proposal, Reply, TITLE_INSTRUCTIONS, current_attachments, prompt, reply_prompt, structured
 
 
 @final
@@ -23,7 +23,7 @@ class GigaChatDialog:
 
     async def interpret(self, text, state):
         proposal = structured(text)
-        if proposal is not None:
+        if proposal is not None and not current_attachments(state):
             return proposal
         return await self._request(*prompt(text, state), Proposal)
 
