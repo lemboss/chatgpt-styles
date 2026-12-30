@@ -6,6 +6,7 @@ import { FILE_ACCEPT, useAttachments } from './attachments.js'
 const theme = ref(localStorage.getItem('chat-theme') || 'light')
 const conversations = ref([])
 const pendingRequests = reactive(new Map())
+const queues = reactive(new Map())
 const seenResponses = reactive(new Map())
 const current = ref('')
 const attachments = useAttachments(current)
@@ -39,6 +40,12 @@ const activity = computed(() => {
 })
 const hasContent = computed(() => messages.value.length > 0 || progress.value.length > 0 || Boolean(Object.keys(state.value?.tables ?? {}).length))
 const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
+const queuedItems = computed(() => (queues.get(current.value)?.items ?? []).filter(item => item.status === 'queued'))
+const queuePaused = computed(() => Boolean(queues.get(current.value)?.paused))
+const queueError = computed(() => queues.get(current.value)?.error || '')
+const choicesLocked = computed(() => locked.value || Boolean(queues.get(current.value)?.items.length))
+const editing = ref('')
+const editText = ref('')
 const openingConversation = computed(() => Boolean(current.value) && !state.value)
 const activeTurn = computed(() => {
   const turns = state.value?.turns
@@ -69,6 +76,147 @@ const subscriptionOptions = computed(() => subscriptionTable.value ? [subscripti
 let stream
 let draftsStream
 let navigation = 0
+let creating
+
+function queue(id) {
+  if (!queues.has(id)) queues.set(id, { items: [], version: 0, state: null, ready: false, paused: false, error: '', busy: false, stream: null, retries: 0 })
+  return queues.get(id)
+}
+
+function persistQueue() {
+  const saved = {}
+  for (const [id, entry] of queues) if (entry.items.length) saved[id] = { items: entry.items, paused: entry.paused, error: entry.error }
+  sessionStorage.setItem('mart-message-queues', JSON.stringify(saved))
+}
+
+function restoreQueues() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('mart-message-queues') || '{}')
+    for (const [id, entry] of Object.entries(saved)) if (id && Array.isArray(entry.items)) {
+      const restored = queue(id)
+      restored.items = entry.items.map(item => ({ ...item, status: item.status === 'accepted' ? 'accepted' : 'queued' }))
+      restored.paused = Boolean(entry.paused)
+      restored.error = entry.error || ''
+    }
+  } catch { sessionStorage.removeItem('mart-message-queues') }
+}
+
+function queueUpdate(id, event) {
+  if (event.type !== 'snapshot' && event.type !== 'state') return
+  const entry = queue(id)
+  if (event.version < entry.version) return
+  entry.version = event.version
+  entry.state = event.data.state
+  entry.ready = true
+  const head = entry.items[0]
+  if (head) {
+    if (['failed', 'interrupted'].includes(entry.state?.turns?.[head.after]?.status)) entry.paused = true
+    const recorded = entry.state?.messages?.some(message => message.id === head.id && message.role === 'user')
+    if (recorded) head.status = 'accepted'
+    const status = entry.state?.turns?.[head.id]?.status
+    const replied = head.receiptVersion && event.version > head.receiptVersion && entry.state?.last_response_id && entry.state.last_response_id !== head.previousResponse && !entry.state?.active_turn_id
+    if ((recorded && ['completed', 'failed', 'interrupted'].includes(status) && !entry.state?.active_turn_id) || replied) {
+      entry.items.shift()
+      if (status === 'failed' || status === 'interrupted') entry.paused = true
+      entry.retries = 0
+    } else if (!recorded && !entry.busy && !entry.state?.active_turn_id && head.status === 'accepted' && (!head.receiptVersion || event.version >= head.receiptVersion)) head.status = 'queued'
+  }
+  persistQueue()
+  pump(id)
+}
+
+function background(id) {
+  if (!id || id === current.value || !queues.get(id)?.items.length || queues.get(id).stream) return
+  const entry = queue(id)
+  entry.ready = false
+  const connection = new EventSource(`/api/drafts/${id}/events`)
+  entry.stream = connection
+  connection.onmessage = message => {
+    try { queueUpdate(id, JSON.parse(message.data)) } catch { entry.paused = true; persistQueue() }
+  }
+  connection.onerror = () => { entry.ready = false }
+}
+
+function refreshQueue(id) {
+  const entry = queue(id)
+  entry.ready = false
+  if (id === current.value) open(id)
+  else { entry.stream?.close(); entry.stream = null; background(id) }
+}
+
+async function pump(id) {
+  const entry = queue(id)
+  const head = entry.items[0]
+  if (!head || head.status !== 'queued' || entry.busy || entry.paused || !entry.ready || (sending.value && current.value === id) || entry.state?.active_turn_id || Object.values(entry.state?.turns ?? {}).some(turn => turn.status === 'active')) return
+  entry.busy = true
+  head.status = 'sending'
+  head.previousResponse = entry.state?.last_response_id || ''
+  persistQueue()
+  beginRequest(id)
+  try {
+    const body = { event_id: head.id, expected_version: entry.version, text: head.text }
+    if (head.attachments.length) body.attachment_ids = head.attachments.map(file => file.id)
+    const receipt = await request(`/api/drafts/${id}/messages`, body, false)
+    head.status = 'accepted'
+    head.receiptVersion = receipt.version
+    acceptRequest(id, receipt)
+    if (current.value === id && entry.items.includes(head)) {
+      waiting.value = head.id
+      if (!state.value?.turns?.[head.id]) acceptedTurn.value = head.id
+      waitingVersion.value = receipt.version
+    }
+    if (entry.state && entry.version >= receipt.version) queueUpdate(id, { type: 'state', version: entry.version, data: { state: entry.state } })
+  } catch (failure) {
+    head.status = 'queued'
+    pendingRequests.delete(id)
+    if (failure.status === 409 && entry.retries < 3) { entry.retries += 1; refreshQueue(id) }
+    else {
+      entry.paused = true
+      entry.error = failure.message
+      if (current.value === id) error.value = failure.message
+    }
+  } finally {
+    entry.busy = false
+    persistQueue()
+    pump(id)
+  }
+}
+
+function removeQueued(item) {
+  const entry = queue(current.value)
+  entry.items.splice(entry.items.indexOf(item), 1)
+  for (const file of item.attachments) fetch(`/api/attachments/${file.id}`, { method: 'DELETE' }).catch(() => {})
+  persistQueue()
+  pump(current.value)
+}
+
+function moveQueued(item, offset) {
+  const items = queue(current.value).items
+  const index = items.indexOf(item)
+  const target = index + offset
+  if (target < 0 || target >= items.length || items[target].status !== 'queued') return
+  items.splice(index, 1)
+  items.splice(target, 0, item)
+  persistQueue()
+}
+
+function saveEdit(item) {
+  const text = editText.value.trim()
+  if (!text && !item.attachments.length) return
+  if (text !== item.text) { item.text = text; item.id = crypto.randomUUID() }
+  editing.value = ''
+  persistQueue()
+}
+
+function resumeQueue() {
+  const entry = queue(current.value)
+  entry.paused = false
+  entry.error = ''
+  if (entry.items[0]?.status === 'queued') entry.items[0].after = ''
+  persistQueue()
+  if (current.value) pump(current.value)
+  else createDraft()
+}
 
 function actions(message) {
   return progress.value.filter(item => item.turn === message.id)
@@ -165,6 +313,7 @@ function update(event) {
   if (event.version < version.value) return
   version.value = event.version
   state.value = event.data.state
+  queueUpdate(current.value, event)
   if (waiting.value && messages.value.some(message => message.id === waiting.value && ['done', 'error', 'interrupted'].includes(message.status))) waiting.value = ''
   if (waitingVersion.value && version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
   if (acceptedTurn.value && state.value?.turns?.[acceptedTurn.value]) acceptedTurn.value = ''
@@ -181,9 +330,14 @@ function update(event) {
 }
 
 function open(id) {
+  const previous = current.value
   navigation += 1
   stream?.close()
   current.value = id
+  if (previous && previous !== id) background(previous)
+  queue(id).stream?.close()
+  queue(id).stream = null
+  if (id) queue(id).ready = false
   localStorage.setItem('mart-active', id)
   state.value = null
   version.value = 0
@@ -204,7 +358,7 @@ function open(id) {
     if (stream !== connection || current.value !== id) return
     try { update(JSON.parse(message.data)) } catch { error.value = 'Не удалось прочитать событие сервера' }
   }
-  connection.onerror = () => { if (stream === connection && current.value === id) error.value = 'Соединение прервано. Восстанавливаем его' }
+  connection.onerror = () => { if (stream === connection && current.value === id) { queue(id).ready = false; error.value = 'Соединение прервано. Восстанавливаем его' } }
   connection.onopen = () => { if (stream === connection && current.value === id) error.value = '' }
 }
 
@@ -213,7 +367,9 @@ async function request(path, body, refresh = true) {
   if (!response.ok) {
     if (response.status === 409 && refresh && path.startsWith(`/api/drafts/${current.value}/`)) open(current.value)
     const detail = await response.json().catch(() => ({}))
-    throw new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : typeof detail.detail === 'string' ? detail.detail : 'Не удалось сохранить действие')
+    const failure = new Error(response.status === 409 ? 'Черновик изменился. Данные обновлены, повторите действие' : typeof detail.detail === 'string' ? detail.detail : 'Не удалось сохранить действие')
+    failure.status = response.status
+    throw failure
   }
   return response.json()
 }
@@ -225,47 +381,46 @@ function selectFiles(event) {
   error.value = attachments.add(files)
 }
 
-async function send() {
+function createDraft() {
+  if (creating) return
+  const startedNavigation = navigation
+  creating = request('/api/drafts', {}).then(response => {
+    const pending = queue('')
+    queues.delete('')
+    queues.set(response.id, pending)
+    pending.version = response.version
+    pending.ready = true
+    pending.state = { turns: {}, active_turn_id: null, messages: [] }
+    updateChat({ id: response.id, title: 'Новая витрина', phase: 'sources', version: response.version, active_turn_id: null, last_response_id: null })
+    if (navigation === startedNavigation) open(response.id)
+    else background(response.id)
+    pending.ready = true
+    pending.paused = false
+    pending.error = ''
+    persistQueue()
+    pump(response.id)
+  }).catch(failure => {
+    queue('').paused = true
+    queue('').error = failure.message
+    error.value = failure.message
+    persistQueue()
+  }).finally(() => { creating = null })
+}
+
+function send() {
   const text = draft.value.trim()
   const files = attachmentFiles.value
   const attachmentIds = files.map(file => file.id)
-  if ((!text && !attachmentIds.length) || locked.value || attachmentPending.value) return
-  sending.value = true
+  if ((!text && !attachmentIds.length) || openingConversation.value || attachmentPending.value) return
+  const id = current.value
+  const entry = queue(id)
+  entry.items.push({ id: crypto.randomUUID(), text, attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })), status: 'queued', after: entry.items.at(-1)?.id || entry.state?.active_turn_id || '' })
+  attachments.consume(id, attachmentIds)
+  draft.value = ''
+  persistQueue()
   error.value = ''
-  let draftId = current.value
-  let expectedVersion = version.value
-  const startedNavigation = navigation
-  try {
-    if (!draftId) {
-      const response = await request('/api/drafts', {})
-      draftId = response.id
-      expectedVersion = response.version
-      attachments.move('', draftId, files)
-      updateChat({ id: draftId, title: 'Новая витрина', phase: 'sources', version: response.version, active_turn_id: null, last_response_id: null })
-      if (navigation === startedNavigation) open(draftId)
-    }
-    const id = crypto.randomUUID()
-    if (current.value === draftId) waiting.value = id
-    beginRequest(draftId)
-    const body = { event_id: id, expected_version: expectedVersion, text }
-    if (attachmentIds.length) body.attachment_ids = attachmentIds
-    const receipt = await request(`/api/drafts/${draftId}/messages`, body)
-    attachments.consume(draftId, attachmentIds)
-    acceptRequest(draftId, receipt)
-    if (current.value !== draftId) return
-    if (!state.value?.turns?.[id]) acceptedTurn.value = id
-    waitingVersion.value = receipt.version
-    if (version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
-    draft.value = ''
-  } catch (failure) {
-    pendingRequests.delete(draftId)
-    if (current.value === draftId) {
-      waiting.value = ''
-      error.value = failure.message
-    }
-  } finally {
-    sending.value = false
-  }
+  if (id) pump(id)
+  else createDraft()
 }
 
 async function retry(message) {
@@ -293,11 +448,12 @@ async function retry(message) {
     }
   } finally {
     sending.value = false
+    pump(draftId)
   }
 }
 
 async function command(proposal) {
-  if (!current.value || locked.value) return
+  if (!current.value || choicesLocked.value) return
   const draftId = current.value
   sending.value = true
   error.value = ''
@@ -315,6 +471,7 @@ async function command(proposal) {
     if (current.value === draftId) error.value = failure.message
   } finally {
     sending.value = false
+    pump(draftId)
   }
 }
 
@@ -355,6 +512,7 @@ function toggleTheme() {
 }
 
 onMounted(async () => {
+  restoreQueues()
   document.addEventListener('visibilitychange', markViewed)
   try {
     const response = await fetch('/api/drafts')
@@ -363,6 +521,8 @@ onMounted(async () => {
     conversations.value.forEach(chat => initializeReadState(chat, true))
     const saved = localStorage.getItem('mart-active')
     open(conversations.value.some(chat => chat.id === saved) ? saved : conversations.value[0]?.id || '')
+    for (const id of queues.keys()) background(id)
+    if (queue('').items.length && !queue('').paused) createDraft()
     draftsStream = new EventSource('/api/drafts/events')
     draftsStream.onmessage = message => {
       try {
@@ -380,6 +540,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', markViewed)
   stream?.close()
   draftsStream?.close()
+  for (const entry of queues.values()) entry.stream?.close()
 })
 </script>
 
@@ -428,13 +589,13 @@ onBeforeUnmount(() => {
                     <div class="assistant-message">{{ message.text }}</div>
                     <section v-if="currentQuestion(message) && keyTable" class="question-panel" aria-label="Выбор ключа">
                       <p class="question-help">Выберите поле таблицы {{ keyTable }}. Для составного ключа введите поля через запятую.</p>
-                      <div class="question-options" role="group" aria-label="Возможные ключи"><button v-for="(name, index) in keyOptions" :key="name" type="button" class="question-option" :data-testid="index === 0 ? 'key-suggestion' : undefined" :disabled="locked" @click="saveKey(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
-                      <div class="question-custom"><input v-model="key" aria-label="Поля ключа" placeholder="Другой ответ"><button type="button" class="question-submit" :disabled="locked || !key.trim()" @click="saveKey(key)">Отправить</button></div>
+                      <div class="question-options" role="group" aria-label="Возможные ключи"><button v-for="(name, index) in keyOptions" :key="name" type="button" class="question-option" :data-testid="index === 0 ? 'key-suggestion' : undefined" :disabled="choicesLocked" @click="saveKey(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
+                      <div class="question-custom"><input v-model="key" aria-label="Поля ключа" placeholder="Другой ответ"><button type="button" class="question-submit" :disabled="choicesLocked || !key.trim()" @click="saveKey(key)">Отправить</button></div>
                     </section>
                     <section v-if="currentQuestion(message) && subscriptionTable" class="question-panel" aria-label="Выбор подписки">
                       <p class="question-help">Варианты для {{ subscriptionTable }} — предположения. Проверьте название перед выбором.</p>
-                      <div class="question-options" role="group" aria-label="Возможные названия подписки"><button v-for="name in subscriptionOptions" :key="name" type="button" class="question-option" :disabled="locked" @click="saveSubscription(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
-                      <div class="question-custom"><input v-model="subscription" aria-label="Название подписки" placeholder="Другой ответ"><button type="button" class="question-submit" data-testid="subscription-save" :disabled="locked || !subscription.trim()" @click="saveSubscription(subscription)">Отправить</button></div>
+                      <div class="question-options" role="group" aria-label="Возможные названия подписки"><button v-for="name in subscriptionOptions" :key="name" type="button" class="question-option" :disabled="choicesLocked" @click="saveSubscription(name)"><span>{{ name }}</span><span aria-hidden="true">›</span></button></div>
+                      <div class="question-custom"><input v-model="subscription" aria-label="Название подписки" placeholder="Другой ответ"><button type="button" class="question-submit" data-testid="subscription-save" :disabled="choicesLocked || !subscription.trim()" @click="saveSubscription(subscription)">Отправить</button></div>
                     </section>
                     <section v-if="sources(message) && Object.keys(sources(message)).length" class="sources-section" aria-label="Сведения об источниках">
                       <button type="button" class="disclosure-toggle sources-toggle" data-testid="sources-toggle" :aria-expanded="Boolean(sourcesOpen[message.id])" :aria-controls="`sources-${message.id}`" @click="sourcesOpen[message.id] = !sourcesOpen[message.id]"><span>Сведения об источниках</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
@@ -447,7 +608,7 @@ onBeforeUnmount(() => {
                           <p v-if="Object.keys(table.relations).length">Связи: {{ Object.entries(table.relations).map(([name, condition]) => `${name}: ${condition}`).join('; ') }}</p>
                         </div>
                       </div>
-                      <button v-if="currentQuestion(message) && !state.confirmed && requires('CONFIRM_SOURCES')" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
+                      <button v-if="currentQuestion(message) && !state.confirmed && requires('CONFIRM_SOURCES')" type="button" class="choice-option" :disabled="choicesLocked" @click="command({ intent: 'confirm_sources' })">Подтвердить источники</button>
                     </section>
                   </div>
                   <div v-if="message.role === 'user' && (message.status === 'interrupted' || state?.turns?.[message.id]?.status === 'interrupted')" class="cancellation-status" data-testid="interrupted-turn">
@@ -462,20 +623,20 @@ onBeforeUnmount(() => {
                 </article>
                 <section v-if="state?.profile" class="result-card">
                   <h2>Отчёт профилирования</h2><p>{{ state.profile.summary }}</p>
-                  <button v-if="!state.profile_accepted" type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'continue_profile', artifact_id: state.profile.id })">Продолжить</button>
+                  <button v-if="!state.profile_accepted" type="button" class="choice-option" :disabled="choicesLocked" @click="command({ intent: 'continue_profile', artifact_id: state.profile.id })">Продолжить</button>
                 </section>
                 <section v-if="state?.prototype" class="result-card">
                   <h2>Алгоритм</h2><p>{{ state.prototype.algorithm }}</p>
                   <div v-if="!state.algorithm_accepted" class="choice-list">
-                    <button type="button" class="choice-option" :disabled="locked" @click="command({ intent: 'accept_algorithm', artifact_id: state.prototype.id })">Принять алгоритм</button>
+                    <button type="button" class="choice-option" :disabled="choicesLocked" @click="command({ intent: 'accept_algorithm', artifact_id: state.prototype.id })">Принять алгоритм</button>
                     <input v-model="revision" aria-label="Правка алгоритма" placeholder="Опишите правку">
-                    <button type="button" class="choice-option" :disabled="locked || !revision.trim()" @click="command({ intent: 'revise_algorithm', artifact_id: state.prototype.id, revision }); revision = ''">Исправить</button>
+                    <button type="button" class="choice-option" :disabled="choicesLocked || !revision.trim()" @click="command({ intent: 'revise_algorithm', artifact_id: state.prototype.id, revision }); revision = ''">Исправить</button>
                   </div>
                 </section>
                 <section v-if="state?.phase === 'assembly' && !state.target" class="result-card">
                   <h2>Имя целевой таблицы</h2>
                   <input v-model="target" aria-label="Имя целевой таблицы" placeholder="Например, mart_orders">
-                  <button type="button" class="choice-option" :disabled="locked || !target.trim()" @click="command({ target }); target = ''">Сохранить имя</button>
+                  <button type="button" class="choice-option" :disabled="choicesLocked || !target.trim()" @click="command({ target }); target = ''">Сохранить имя</button>
                 </section>
                 <section v-if="state?.result" class="result-card"><h2>Витрина готова</h2><p>{{ state.result.summary }}: {{ state.result.target }}</p></section>
               </div>
@@ -483,6 +644,14 @@ onBeforeUnmount(() => {
             <div class="composer-area">
               <p v-if="error" class="error-message" role="alert">{{ error }}</p>
               <p v-if="stoppingCurrent" class="cancellation-status" role="status">Останавливаем…</p>
+              <section v-if="queuedItems.length" class="message-queue" aria-label="Очередь сообщений" data-testid="message-queue">
+                <div class="queue-heading"><strong>В очереди: {{ queuedItems.length }}</strong><button v-if="queuePaused" type="button" @click="resumeQueue">Продолжить очередь</button></div>
+                <p v-if="queueError" class="queue-error" role="alert">{{ queueError }}</p>
+                <div v-for="(item, index) in queuedItems" :key="item.id" class="queue-item" data-testid="queued-message">
+                  <template v-if="editing === item.id"><textarea v-model="editText" aria-label="Изменить сообщение"></textarea><button type="button" @click="saveEdit(item)">Сохранить</button><button type="button" @click="editing = ''">Отмена</button></template>
+                  <template v-else><span>{{ item.text || 'Сообщение с файлами' }}</span><span v-if="item.attachments.length">{{ item.attachments.map(file => file.name).join(', ') }}</span><button type="button" :aria-label="`Изменить сообщение ${index + 1}`" @click="editing = item.id; editText = item.text">Изменить</button><button type="button" :aria-label="`Раньше сообщение ${index + 1}`" :disabled="index === 0" @click="moveQueued(item, -1)">↑</button><button type="button" :aria-label="`Позже сообщение ${index + 1}`" :disabled="index === queuedItems.length - 1" @click="moveQueued(item, 1)">↓</button><button type="button" :aria-label="`Удалить сообщение ${index + 1}`" @click="removeQueued(item)">Удалить</button></template>
+                </div>
+              </section>
               <form class="composer" @submit.prevent="send">
                 <div v-if="attachmentFiles.length" class="attachment-list attachment-list--composer"><AttachmentCard v-for="file in attachmentFiles" :key="file.key" :file="file" :removable="!sending" @remove="attachments.remove(file)" /></div>
                 <div class="composer-row">
@@ -490,7 +659,7 @@ onBeforeUnmount(() => {
                   <button type="button" class="attach-button" aria-label="Прикрепить файлы" title="Прикрепить файлы (до 10 МиБ каждый)" data-testid="attach" :disabled="openingConversation || sending || attachmentFiles.length >= 5" @click="fileInput?.click()">＋</button>
                   <textarea v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="2" @keydown.enter.exact.prevent="send"></textarea>
                   <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
-                  <button v-else class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || locked">↑</button>
+                  <button class="send-button" type="submit" data-testid="send" :aria-label="activeTurn || queuedItems.length ? 'Добавить в очередь' : 'Отправить сообщение'" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || openingConversation">↑</button>
                 </div>
               </form>
               <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>
