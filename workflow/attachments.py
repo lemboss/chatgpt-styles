@@ -1,6 +1,8 @@
 """Стадирование извлечённого текста и запуск ридера вне процесса API."""
 
 import asyncio
+import csv
+import io
 import json
 import re
 import sys
@@ -34,7 +36,19 @@ def validate_name(name):
 
 
 def metadata(item):
-    return {key: item[key] for key in ('id', 'name', 'size', 'extension', 'truncated')}
+    result = {key: item[key] for key in ('id', 'name', 'size', 'extension', 'truncated')}
+    if 'preview' in item:
+        result['preview'] = item['preview']
+    if item['extension'] in ('.csv', '.tsv', '.xlsx') and item.get('text'):
+        text = item['text']
+        if item['extension'] == '.xlsx':
+            text = text.split('\n', 2)[-1]
+        rows = list(csv.reader(io.StringIO(text), delimiter=',' if item['extension'] == '.csv' else '\t'))[:4]
+        if rows and rows[0]:
+            columns = [cell[:80] for cell in rows[0][:4]]
+            result['preview'] = {'title': Path(item['name']).stem.capitalize(), 'columns': columns,
+                                 'rows': [[cell[:80] for cell in row[:len(columns)]] for row in rows[1:]]}
+    return result
 
 
 def file_context(items):

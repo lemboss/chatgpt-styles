@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AttachmentCard from './AttachmentCard.vue'
-import { FILE_ACCEPT, useAttachments } from './attachments.js'
+import { FILE_ACCEPT, MAX_FILES, useAttachments } from './attachments.js'
 
 const theme = ref(localStorage.getItem('chat-theme') || 'light')
 const conversations = ref([])
@@ -16,6 +16,7 @@ const attachments = useAttachments(current)
 const attachmentFiles = attachments.files
 const attachmentPending = attachments.pending
 const fileInput = ref(null)
+const attachmentMenu = ref(false)
 const state = ref(null)
 const version = ref(0)
 const draft = ref('')
@@ -384,6 +385,7 @@ function update(event) {
 
 function open(id) {
   const previous = current.value
+  attachmentMenu.value = false
   if (previous !== id) editing.value = ''
   navigation += 1
   stream?.close()
@@ -433,6 +435,15 @@ function selectFiles(event) {
   event.target.value = ''
   if (!files.length) return
   error.value = attachments.add(files)
+}
+
+function dropFiles(event) {
+  if (event.dataTransfer?.files?.length) error.value = attachments.add([...event.dataTransfer.files])
+}
+
+function chooseFiles() {
+  attachmentMenu.value = false
+  fileInput.value?.click()
 }
 
 function createDraft() {
@@ -485,7 +496,7 @@ function send() {
     return
   }
   const event = display(id, '', text, files)
-  entry.items.push({ id: event, text, attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })), status: 'queued', after: entry.items.at(-1)?.id || entry.state?.active_turn_id || '' })
+  entry.items.push({ id: event, text, attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated, preview: file.preview })), status: 'queued', after: entry.items.at(-1)?.id || entry.state?.active_turn_id || '' })
   attachments.consume(id, attachmentIds)
   persistQueue()
   error.value = ''
@@ -495,7 +506,8 @@ function send() {
 
 function display(id, turn, text, files) {
   const event = crypto.randomUUID()
-  optimistic.set(event, { id: event, draftId: id, steerTurn: turn, role: 'user', text, status: 'pending', attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })) })
+  attachmentMenu.value = false
+  optimistic.set(event, { id: event, draftId: id, steerTurn: turn, role: 'user', text, status: 'pending', attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated, preview: file.preview })) })
   draft.value = ''
   composerExpanded.value = false
   nextTick(sizeComposer)
@@ -725,7 +737,7 @@ onBeforeUnmount(() => {
             <div v-else ref="transcript" class="message-list" role="log" aria-label="Переписка" aria-live="polite">
               <div class="message-column">
                 <article v-for="message in messages" :key="message.id" class="message" :class="`message--${message.role}`" :data-testid="`${message.role}-message`">
-                  <div v-if="message.role === 'user'" class="user-bubble"><div v-if="message.attachments?.length" class="attachment-list attachment-list--sent"><AttachmentCard v-for="file in message.attachments" :key="file.id" :file="file" /></div><span v-if="message.text">{{ message.text }}</span><button v-if="message.status === 'error' && (!message.retry_reply || (clarification?.turn === message.id && lastUser?.id === message.id))" type="button" class="retry-button" :disabled="locked" @click="retry(message)">{{ message.retry_reply ? 'Повторить генерацию' : 'Повторить разбор' }}</button></div>
+                  <div v-if="message.role === 'user'" class="user-bubble" :class="{ 'user-bubble--files': message.attachments?.length && !message.text }"><div v-if="message.attachments?.length" class="attachment-list attachment-list--sent"><AttachmentCard v-for="file in message.attachments" :key="file.id" :file="file" /></div><span v-if="message.text">{{ message.text }}</span><button v-if="message.status === 'error' && (!message.retry_reply || (clarification?.turn === message.id && lastUser?.id === message.id))" type="button" class="retry-button" :disabled="locked" @click="retry(message)">{{ message.retry_reply ? 'Повторить генерацию' : 'Повторить разбор' }}</button></div>
                   <div v-else class="assistant-turn">
                     <div class="assistant-message">{{ message.text }}</div>
                     <section v-if="currentQuestion(message) && keyTable" class="question-panel" aria-label="Выбор ключа">
@@ -802,11 +814,11 @@ onBeforeUnmount(() => {
                   </template>
                 </div>
               </section>
-              <form class="composer" :class="{ 'composer--expanded': composerExpanded }" @submit.prevent="send">
-                <div v-if="attachmentFiles.length" class="attachment-list attachment-list--composer"><AttachmentCard v-for="file in attachmentFiles" :key="file.key" :file="file" :removable="!sending" @remove="attachments.remove(file)" /></div>
+              <form class="composer" :class="{ 'composer--expanded': composerExpanded }" @submit.prevent="send" @drop.prevent="dropFiles" @dragover.prevent @keydown.esc="attachmentMenu = false">
+                <div v-if="attachmentFiles.length" class="attachment-list attachment-list--composer"><AttachmentCard v-for="file in attachmentFiles" :key="file.key" :file="file" :removable="!sending" draft @remove="attachments.remove(file)" /></div>
                 <div class="composer-row" :class="{ 'composer-row--multiline': composerMultiline }">
                   <input ref="fileInput" class="attachment-input" type="file" :accept="FILE_ACCEPT" multiple data-testid="attachment-input" @change="selectFiles">
-                  <button type="button" class="attach-button" aria-label="Прикрепить файлы" title="Прикрепить файлы (до 10 МиБ каждый)" data-testid="attach" :disabled="openingConversation || sending || attachmentFiles.length >= 5" @click="fileInput?.click()">＋</button>
+                  <button type="button" class="attach-button" aria-label="Прикрепить файлы" :aria-expanded="attachmentMenu" aria-controls="attachment-menu" title="Прикрепить файлы (до 10 МиБ каждый)" data-testid="attach" :disabled="openingConversation || sending || attachmentFiles.length >= MAX_FILES" @click="attachmentMenu = !attachmentMenu">＋</button>
                   <textarea ref="composerField" v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="1" @input="sizeComposer" @keydown.enter.exact.prevent="send"></textarea>
                   <div class="composer-actions">
                     <button v-if="composerOverflow || composerExpanded" class="composer-expand" type="button" :aria-label="composerExpanded ? 'Свернуть поле ввода' : 'Развернуть поле ввода'" :aria-expanded="composerExpanded" @click="toggleComposer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path v-if="composerExpanded" d="M4 10h6V4M20 14h-6v6M10 10 4 4M14 14l6 6"/><path v-else d="M10 4H4v6M14 20h6v-6M4 10l6-6M20 14l-6 6"/></svg></button>
@@ -815,6 +827,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </form>
+              <div v-if="attachmentMenu" id="attachment-menu" class="attachment-menu" data-testid="attachment-menu"><button type="button" class="attachment-menu-item" @click="chooseFiles"><span class="attachment-menu-icon" aria-hidden="true">♧</span><span>Добавить файлы</span><small>Загрузить с компьютера</small></button><p>До {{ MAX_FILES }} файлов по 10 МиБ каждый</p></div>
               <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>
             </div>
           </div>

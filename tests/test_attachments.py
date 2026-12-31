@@ -13,7 +13,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from server import create_app
 from workflow.attachment_reader import MAX_BYTES, MAX_TEXT
-from workflow.attachments import AttachmentError, AttachmentReader, AttachmentStore
+from workflow.attachments import AttachmentError, AttachmentReader, AttachmentStore, metadata
 from workflow.demo_model import prompt
 from workflow.demo_service import DemoService, MockTools, grounded
 from workflow.demo_storage import FileDrafts
@@ -63,6 +63,14 @@ class Dialog:
 
 
 class AttachmentTests(unittest.IsolatedAsyncioTestCase):
+    def test_csv_metadata_contains_small_table_preview(self):
+        item = {'id': 'sample', 'name': 'table.csv', 'size': 25, 'extension': '.csv', 'truncated': False, 'text': 'field,value\nalpha,1\n'}
+        self.assertEqual(metadata(item)['preview'], {'title': 'Table', 'columns': ['field', 'value'], 'rows': [['alpha', '1']]})
+
+    def test_csv_preview_survives_event_projection(self):
+        item = {'id': 'sample', 'name': 'table.csv', 'size': 25, 'extension': '.csv', 'truncated': False, 'text': 'field,value\nalpha,1\n'}
+        self.assertEqual(metadata(metadata(item))['preview'], metadata(item)['preview'])
+
     async def test_real_readers_and_text_limit(self):
         reader = AttachmentReader()
         self.assertIn('orders\torder_id', (await reader.read(xlsx(), '.xlsx'))['text'])

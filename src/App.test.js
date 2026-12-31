@@ -83,6 +83,33 @@ describe('Поле длинного сообщения', () => {
   })
 })
 
+describe('Загрузка файлов', () => {
+  it('открывает меню загрузки кнопкой плюс', async () => {
+    const view = mount(App)
+    await flushPromises()
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    await view.get('[data-testid="attach"]').trigger('click')
+    expect(view.find('[data-testid="attachment-menu"]').exists()).toBe(true)
+  })
+
+  it('сохраняет предпросмотр таблицы после серверного снимка', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 3, data: { state: { phase: 'sources', messages: [{ id: 'file-message', role: 'user', text: '', attachments: [{ id: 'file', name: 'table.csv', extension: '.csv', size: 20, preview: { title: 'Table', columns: ['field', 'value'], rows: [['alpha', '1']] } }] }], progress: [] } } })
+    await flushPromises()
+    expect(view.get('.attachment-card--table table').text()).toContain('alpha')
+  })
+
+  it('закрывает меню при смене диалога', async () => {
+    const view = mount(App)
+    await flushPromises()
+    await view.get('[data-testid="new-chat"]').trigger('click')
+    await view.get('[data-testid="attach"]').trigger('click')
+    await view.get('[data-testid="conversation-item"]').trigger('click')
+    expect(view.find('[data-testid="attachment-menu"]').exists()).toBe(false)
+  })
+})
+
 describe('Продолжение ответа и сохранённая очередь', () => {
   it('показывает продолжение в переписке сразу после отправки во время ответа', async () => {
     const view = mount(App)
@@ -1076,6 +1103,13 @@ describe('Файлы в сообщении', () => {
   beforeEach(() => {
     uploads.length = 0
     vi.stubGlobal('XMLHttpRequest', Upload)
+  })
+
+  it('добавляет файл при перетаскивании в поле', async () => {
+    const view = mount(App)
+    await flushPromises()
+    await view.get('form').trigger('drop', { dataTransfer: { files: [new File(['alpha'], 'table.csv')] } })
+    expect(uploads).toHaveLength(1)
   })
 
   it('показывает прогресс и извлечение текста, отправляет файл без сообщения', async () => {
