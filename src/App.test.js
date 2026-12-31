@@ -611,6 +611,21 @@ describe('Свободное уточнение', () => {
     expect(fetch.mock.calls.at(-1)[0]).toBe('/api/drafts/draft-7/turns/t/retry-reply')
     view.unmount()
   })
+
+  it('показывает номер попытки при недоступности внутреннего компонента', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 3, data: { state: {
+      phase: 'sources', activity: 'Попытка 2 из 3',
+      messages: [{ id: 't', role: 'user', text: 'Витрина', status: 'pending' }],
+      progress: [{ turn: 't', stage: 'sources', text: 'Попытка 2 из 3' }],
+      turns: { t: { id: 't', status: 'active' } }, active_turn_id: 't', actions: {},
+    } } })
+    await flushPromises()
+    const status = view.get('.progress-toggle').text()
+    view.unmount()
+    expect(status).toContain('Попытка 2 из 3')
+  })
 })
 
 describe('Индикаторы в списке диалогов', () => {

@@ -1,8 +1,10 @@
 import json
 import os
 import unittest
+from typing import final
 from unittest.mock import patch
 
+from httpx import ConnectError
 from pydantic import ValidationError
 
 from workflow.demo_rules import empty
@@ -25,11 +27,28 @@ class Client:
         return self
 
     async def __aexit__(self, *_):
-        return None
+        return False
 
     async def achat(self, payload):
         self.payload = payload
         return type("Response", (), {"choices": [type("Choice", (), {"message": type("Message", (), {"content": self.content})()})()]})()
+
+
+@final
+class UnavailableClient:
+    """Имитирует недоступность сетевого соединения с моделью."""
+
+    def __call__(self, **options):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    async def achat(self, payload):
+        raise ConnectError("Connection refused")
 
 
 class GigaChatDialogTest(unittest.IsolatedAsyncioTestCase):
@@ -40,6 +59,11 @@ class GigaChatDialogTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"GIGACODE_AUTH_KEY": "test-key"}):
             result = await GigaChatDialog("GigaChat-3-Lightning", client).interpret("Витрина", empty("draft-7"))
             self.assertEqual(result["description"], "Витрина")
+
+    async def test_network_failure_can_be_retried(self):
+        with patch.dict(os.environ, {"GIGACODE_AUTH_KEY": "test-key"}):
+            with self.assertRaises(ConnectionError):
+                await GigaChatDialog("GigaChat-3-Lightning", UnavailableClient()).interpret("Витрина", empty("draft-7"))
 
     async def test_request_uses_local_certificate(self):
         client = Client(json.dumps({"description": "", "facts": [], "target": "", "depth": None, "intent": "", "artifact_id": "", "revision": "", "uncertainty": ""}))

@@ -369,6 +369,8 @@ class DemoService:
                 item["signature"] = model_context_signature(state)
             # Для удалённого адаптера starting сохраняется до подтверждения external_id.
             item["status"] = "starting" if pending and hasattr(self._tools, "start") else "running"
+            item["attempt"] = 1
+            item["max_attempts"] = 3 if item["kind"] in ("model", "reply") or (pending and getattr(self._tools, "local_only", False)) else 1
             kind = "tool_started" if pending else {"reply": "reply_started", "title": "title_started"}.get(item["kind"], "model_started")
             events = [{"type": "job_progress", "data": {"stage": item["kind"], "status": "Выполняется", "turn_id": item["turn"], "action_id": action_id}}] if pending else []
             if item["kind"] == "title":
@@ -382,8 +384,34 @@ class DemoService:
             if not changed or not item or item["status"] not in IN_FLIGHT:
                 return None
             key = operation_key(identifier, item)
-            task = self._runner.start(key, lambda: factory(saved["state"], item))
+            task = self._runner.start(key, lambda: self._invoke(identifier, factory, saved["state"], item))
             return key, task
+
+    async def _invoke(self, identifier, factory, state, item):
+        for attempt in range(1, item["max_attempts"] + 1):
+            try:
+                return await factory(state, item)
+            except (ConnectionError, TimeoutError) as error:
+                if attempt == item["max_attempts"]:
+                    raise
+                if not await self._retry(identifier, item["id"], attempt, error):
+                    raise asyncio.CancelledError from error
+                await asyncio.sleep(0.2 * attempt)
+
+    async def _retry(self, identifier, action_id, attempt, error):
+        def change(document):
+            state = deepcopy(document["state"])
+            item = state["actions"].get(action_id)
+            if not item or not action_allowed(state, item) or item["status"] not in IN_FLIGHT or item.get("attempt") != attempt:
+                return None
+            item["attempt"] = attempt + 1
+            state["activity"] = f"Внутренний компонент недоступен. Попытка {item['attempt']} из {item['max_attempts']}"
+            state["progress"].append({"turn": item["turn"], "stage": state["phase"], "text": state["activity"]})
+            return Change(state, journal=[record(identifier, item["turn"], state["phase"], "component_retry", "scheduled", action_id, tool=item["kind"], attempt=item["attempt"], code=type(error).__name__)])
+
+        state = (await self._change(identifier, change))["state"]
+        item = state["actions"].get(action_id)
+        return bool(item and action_allowed(state, item) and item["status"] in IN_FLIGHT and item.get("attempt") == attempt + 1)
 
     def _schedule_title(self, identifier, item):
         return self._runner.launch(("execute", *operation_key(identifier, item)),
@@ -554,7 +582,7 @@ class DemoService:
         state["question"] = ""
         state["activity"] = "Не удалось сформулировать ответ"
         state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-        text = "Не удалось сформулировать ответ. Повторите генерацию."
+        text = "Не удалось сформулировать ответ" + (f" после {item['attempt']} попыток" if item.get("attempt", 1) > 1 else "") + ". Повторите генерацию"
         events = [{"type": "error", "data": {"text": text}}, assistant(state, turn, text, technical=True)]
         return Change(state, events, [record(identifier, turn, state["phase"], "reply_failed", "error", item["id"], code=code)])
 
@@ -696,12 +724,12 @@ class DemoService:
                 user_message(state, turn)["status"] = "error"
                 text = ("Для обработки сообщения не настроен ключ GigaChat"
                                      if str(error) == "GigaChat authorization key is missing"
-                                     else "Не удалось разобрать сообщение. Повторите отправку")
+                                     else "Не удалось разобрать сообщение" + (f" после {item['attempt']} попыток" if item.get("attempt", 1) > 1 else "") + ". Повторите отправку")
                 state["activity"] = "Разбор сообщения остановлен"
             else:
                 if state["pending"] and state["pending"]["id"] == action_id:
                     state["pending"] = None
-                text = "Этап завершился ошибкой. Повторите действие"
+                text = "Этап завершился ошибкой" + (f" после {item['attempt']} попыток" if item.get("attempt", 1) > 1 else "") + ". Повторите действие"
                 state["activity"] = "Выполнение действия остановлено"
             state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
             events = [{"type": "error", "data": {"text": text}}, assistant(state, turn, text, technical=True)]

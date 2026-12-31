@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import asyncio
+from typing import final
 from uuid import uuid4
 
 from workflow.demo_rules import decide, empty
@@ -42,6 +43,28 @@ class MissingKeyDialog:
 
     async def interpret(self, text, state):
         raise RuntimeError("GigaChat authorization key is missing")
+
+
+@final
+class UnavailableDialog:
+    """Временно теряет доступ к модели во время разбора сообщения."""
+
+    def __init__(self, failures, pause=False):
+        self.failures = failures
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+        if not pause:
+            self.resume.set()
+
+    async def interpret(self, text, state):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise ConnectionError("Component unavailable")
+        if not self.resume.is_set():
+            self.started.set()
+            await self.resume.wait()
+        return {"description": text, "facts": [], "intent": ""}
 
 
 class ConflictOnceDrafts(FileDrafts):
@@ -249,6 +272,29 @@ class DemoFlowTest(unittest.IsolatedAsyncioTestCase):
             await service.interpret(draft["id"], "turn-8")
             saved = await service.snapshot(draft["id"])
             self.assertEqual([(item["id"], item["status"]) for item in saved["state"]["messages"] if item["role"] == "user"], [("turn-8", "done")])
+
+    async def test_unavailable_model_shows_the_current_attempt(self):
+        with tempfile.TemporaryDirectory() as path:
+            dialog = UnavailableDialog(1, pause=True)
+            service = DemoService(FileDrafts(path), dialog, MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            task = asyncio.create_task(service.interpret(draft["id"], "turn-8"))
+            await asyncio.wait_for(dialog.started.wait(), 2)
+            saved = await service.snapshot(draft["id"])
+            dialog.resume.set()
+            await asyncio.wait_for(task, 2)
+            self.assertTrue(any("Попытка 2 из 3" in item["text"] for item in saved["state"]["progress"]))
+
+    async def test_unavailable_model_reports_exhausted_attempts(self):
+        with tempfile.TemporaryDirectory() as path:
+            dialog = UnavailableDialog(3)
+            service = DemoService(FileDrafts(path), dialog, MockTools())
+            draft = await service.create()
+            await service.receive(draft["id"], "turn-8", 0, "Витрина заказов")
+            await asyncio.wait_for(service.interpret(draft["id"], "turn-8"), 2)
+            saved = await service.snapshot(draft["id"])
+            self.assertIn("3 попыток", saved["state"]["messages"][-1]["text"])
 
     async def test_missing_model_key_names_actual_reason(self):
         with tempfile.TemporaryDirectory() as path:

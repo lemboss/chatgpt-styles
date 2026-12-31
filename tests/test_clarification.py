@@ -63,7 +63,7 @@ class FailingReply(Dialog):
     async def generate_reply(self, state):
         self.replies.append(state["clarification"]["reasons"])
         if len(self.replies) == 1:
-            raise TimeoutError("provider timeout")
+            raise RuntimeError("invalid provider response")
         return "Ответ после повтора"
 
 
