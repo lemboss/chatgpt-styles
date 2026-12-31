@@ -16,6 +16,10 @@ const fileInput = ref(null)
 const state = ref(null)
 const version = ref(0)
 const draft = ref('')
+const composerField = ref(null)
+const composerExpanded = ref(false)
+const composerMultiline = ref(false)
+const composerOverflow = ref(false)
 const revision = ref('')
 const target = ref('')
 const key = ref('')
@@ -254,6 +258,23 @@ function scroll() {
   })
 }
 
+function sizeComposer() {
+  const field = composerField.value
+  if (!field) return
+  field.style.height = 'auto'
+  if (field.scrollHeight) field.style.height = `${field.scrollHeight}px`
+  composerMultiline.value = field.scrollHeight > 36
+  composerOverflow.value = field.scrollHeight > field.clientHeight
+}
+
+function toggleComposer() {
+  composerExpanded.value = !composerExpanded.value
+  nextTick(() => {
+    sizeComposer()
+    composerField.value?.focus()
+  })
+}
+
 function rememberResponse(id, response) {
   if (seenResponses.get(id) === (response || '')) return
   seenResponses.set(id, response || '')
@@ -417,6 +438,8 @@ function send() {
   entry.items.push({ id: crypto.randomUUID(), text, attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })), status: 'queued', after: entry.items.at(-1)?.id || entry.state?.active_turn_id || '' })
   attachments.consume(id, attachmentIds)
   draft.value = ''
+  composerExpanded.value = false
+  nextTick(sizeComposer)
   persistQueue()
   error.value = ''
   if (id) pump(id)
@@ -514,6 +537,7 @@ function toggleTheme() {
 onMounted(async () => {
   restoreQueues()
   document.addEventListener('visibilitychange', markViewed)
+  window.addEventListener('resize', sizeComposer)
   try {
     const response = await fetch('/api/drafts')
     if (!response.ok) throw new Error('Список диалогов недоступен')
@@ -538,6 +562,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   attachments.dispose()
   document.removeEventListener('visibilitychange', markViewed)
+  window.removeEventListener('resize', sizeComposer)
   stream?.close()
   draftsStream?.close()
   for (const entry of queues.values()) entry.stream?.close()
@@ -652,14 +677,17 @@ onBeforeUnmount(() => {
                   <template v-else><span>{{ item.text || 'Сообщение с файлами' }}</span><span v-if="item.attachments.length">{{ item.attachments.map(file => file.name).join(', ') }}</span><button type="button" :aria-label="`Изменить сообщение ${index + 1}`" @click="editing = item.id; editText = item.text">Изменить</button><button type="button" :aria-label="`Раньше сообщение ${index + 1}`" :disabled="index === 0" @click="moveQueued(item, -1)">↑</button><button type="button" :aria-label="`Позже сообщение ${index + 1}`" :disabled="index === queuedItems.length - 1" @click="moveQueued(item, 1)">↓</button><button type="button" :aria-label="`Удалить сообщение ${index + 1}`" @click="removeQueued(item)">Удалить</button></template>
                 </div>
               </section>
-              <form class="composer" @submit.prevent="send">
+              <form class="composer" :class="{ 'composer--expanded': composerExpanded }" @submit.prevent="send">
                 <div v-if="attachmentFiles.length" class="attachment-list attachment-list--composer"><AttachmentCard v-for="file in attachmentFiles" :key="file.key" :file="file" :removable="!sending" @remove="attachments.remove(file)" /></div>
-                <div class="composer-row">
+                <div class="composer-row" :class="{ 'composer-row--multiline': composerMultiline }">
                   <input ref="fileInput" class="attachment-input" type="file" :accept="FILE_ACCEPT" multiple data-testid="attachment-input" @change="selectFiles">
                   <button type="button" class="attach-button" aria-label="Прикрепить файлы" title="Прикрепить файлы (до 10 МиБ каждый)" data-testid="attach" :disabled="openingConversation || sending || attachmentFiles.length >= 5" @click="fileInput?.click()">＋</button>
-                  <textarea v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="2" @keydown.enter.exact.prevent="send"></textarea>
-                  <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
-                  <button class="send-button" type="submit" data-testid="send" :aria-label="activeTurn || queuedItems.length ? 'Добавить в очередь' : 'Отправить сообщение'" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || openingConversation">↑</button>
+                  <textarea ref="composerField" v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="1" @input="sizeComposer" @keydown.enter.exact.prevent="send"></textarea>
+                  <div class="composer-actions">
+                    <button v-if="composerOverflow || composerExpanded" class="composer-expand" type="button" :aria-label="composerExpanded ? 'Свернуть поле ввода' : 'Развернуть поле ввода'" :aria-expanded="composerExpanded" @click="toggleComposer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path v-if="composerExpanded" d="M4 10h6V4M20 14h-6v6M10 10 4 4M14 14l6 6"/><path v-else d="M10 4H4v6M14 20h6v-6M4 10l6-6M20 14l-6 6"/></svg></button>
+                    <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
+                    <button class="send-button" type="submit" data-testid="send" :aria-label="activeTurn || queuedItems.length ? 'Добавить в очередь' : 'Отправить сообщение'" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || openingConversation">↑</button>
+                  </div>
                 </div>
               </form>
               <p class="composer-caption">Сведения проверяются перед запуском каждого этапа</p>

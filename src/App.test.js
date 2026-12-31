@@ -28,6 +28,61 @@ beforeEach(() => {
   })))
 })
 
+describe('Поле длинного сообщения', () => {
+  it('увеличивает высоту по содержимому', async () => {
+    const view = mount(App)
+    await flushPromises()
+    const field = view.get('[aria-label="Сообщение"]')
+    Object.defineProperty(field.element, 'scrollHeight', { configurable: true, value: 88 })
+    Object.defineProperty(field.element, 'clientHeight', { configurable: true, value: 88 })
+    await field.setValue('Первая строка\nВторая строка\nТретья строка')
+    const height = field.element.style.height
+    view.unmount()
+    expect(height).toBe('88px')
+  })
+
+  it('предлагает развернуть поле при переполнении', async () => {
+    const view = mount(App)
+    await flushPromises()
+    const field = view.get('[aria-label="Сообщение"]')
+    Object.defineProperty(field.element, 'scrollHeight', { configurable: true, value: 440 })
+    Object.defineProperty(field.element, 'clientHeight', { configurable: true, value: 192 })
+    await field.setValue('Очень длинное сообщение')
+    const visible = view.find('[aria-label="Развернуть поле ввода"]').exists()
+    view.unmount()
+    expect(visible).toBe(true)
+  })
+
+  it('сохраняет черновик при развороте поля', async () => {
+    const view = mount(App)
+    await flushPromises()
+    const field = view.get('[aria-label="Сообщение"]')
+    Object.defineProperty(field.element, 'scrollHeight', { configurable: true, value: 440 })
+    Object.defineProperty(field.element, 'clientHeight', { configurable: true, value: 192 })
+    await field.setValue('Длинный черновик')
+    await view.get('[aria-label="Развернуть поле ввода"]').trigger('click')
+    const text = field.element.value
+    view.unmount()
+    expect(text).toBe('Длинный черновик')
+  })
+
+  it('обновляет высоту после изменения ширины окна', async () => {
+    const view = mount(App)
+    await flushPromises()
+    const field = view.get('[aria-label="Сообщение"]')
+    Object.defineProperty(field.element, 'scrollHeight', { configurable: true, value: 36 })
+    Object.defineProperty(field.element, 'clientHeight', { configurable: true, value: 36 })
+    await field.setValue('Длинная строка после сужения окна')
+    Object.defineProperty(field.element, 'scrollHeight', { configurable: true, value: 300 })
+    Object.defineProperty(field.element, 'clientHeight', { configurable: true, value: 192 })
+    window.dispatchEvent(new Event('resize'))
+    await flushPromises()
+    const visible = view.find('[aria-label="Развернуть поле ввода"]').exists()
+    view.unmount()
+    expect(visible).toBe(true)
+  })
+})
+
 describe('Очередь сообщений', () => {
   it('держит новое сообщение локально, пока предыдущий ход активен', async () => {
     const view = mount(App)
