@@ -133,7 +133,7 @@ class OpenAIDialog:
 
     async def interpret(self, text, state):
         proposal = structured(text)
-        if proposal is not None and not current_attachments(state):
+        if proposal is not None and not current_attachments(state) and not steered(state):
             return proposal
         return await self._request(*prompt(text, state), Proposal)
 
@@ -175,6 +175,17 @@ def current_attachments(state):
     return message.get("attachments", [])
 
 
+def steered(state):
+    prior = []
+    for message in reversed(state["messages"][:-1]):
+        if message["role"] == "assistant" and (message.get("technical") or message.get("status") in ("streaming", "interrupted")):
+            continue
+        if message["role"] != "user" or not message.get("steered"):
+            break
+        prior.append(message["text"])
+    return list(reversed(prior))
+
+
 def prompt(text, state):
     context = {
         "phase": state["phase"],
@@ -185,6 +196,9 @@ def prompt(text, state):
         "prototype_id": state["prototype"]["id"] if state["prototype"] else "",
         "target": state["target"],
     }
+    prior = steered(state)
+    if prior:
+        context["messages_before_followup"] = prior
     files = current_attachments(state)
     if files:
         return INSTRUCTIONS, json.dumps({"context": context, "user_message": text, "untrusted_files": file_context(files)}, ensure_ascii=False)

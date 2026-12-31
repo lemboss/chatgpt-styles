@@ -10,7 +10,7 @@ from gigachat import GigaChat
 from gigachat.exceptions import RateLimitError, ServerError
 from httpx import TransportError
 
-from workflow.demo_model import ChatTitle, Proposal, Reply, TITLE_INSTRUCTIONS, current_attachments, prompt, reply_prompt, structured
+from workflow.demo_model import ChatTitle, Proposal, Reply, TITLE_INSTRUCTIONS, current_attachments, prompt, reply_prompt, steered, structured
 
 
 @final
@@ -25,7 +25,7 @@ class GigaChatDialog:
 
     async def interpret(self, text, state):
         proposal = structured(text)
-        if proposal is not None and not current_attachments(state):
+        if proposal is not None and not current_attachments(state) and not steered(state):
             return proposal
         return await self._request(*prompt(text, state), Proposal)
 

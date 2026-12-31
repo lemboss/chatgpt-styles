@@ -294,7 +294,7 @@ class DemoService:
                 if attempt == 4:
                     raise
 
-    async def receive(self, identifier, turn, expected, text, attachments=()):
+    async def receive(self, identifier, turn, expected, text, attachments=(), steer_turn=""):
         if not text.strip() and not attachments:
             raise ValueError("Message cannot be empty")
         content = json.dumps([text, [item["id"] for item in attachments]], ensure_ascii=False) if attachments else text
@@ -317,8 +317,14 @@ class DemoService:
                 add_action(state, str(uuid4()), turn, "model", fingerprint)
                 state["activity"] = "Повторяю разбор сообщения"
                 return Change(state, journal=[record(identifier, turn, state["phase"], "message_retry", "saved")])
-            if not current_version(document, expected) or active_turn(state):
+            if not current_version(document, expected):
                 raise Conflict("Draft version has changed or another turn is active")
+            previous = active_turn(state)
+            if previous and previous != steer_turn:
+                raise Conflict("Another turn is active")
+            if steer_turn and not previous and steer_turn not in state["turns"]:
+                raise Conflict("Steered turn was not found")
+            events = interrupt(state, previous, now(), "steered") if previous else []
             begin_turn(state, turn, now())
             add_action(state, str(uuid4()), turn, "model", fingerprint)
             if not any(message["role"] == "user" for message in state["messages"]):
@@ -329,10 +335,12 @@ class DemoService:
             state["messages"].append(message)
             state["activity"] = "Разбираю сообщение"
             state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
-            return Change(state, [{"type": "user_message", "data": {"id": turn, "text": text, "attachments": [metadata(item) for item in attachments]}}],
+            return Change(state, events + [{"type": "user_message", "data": {"id": turn, "text": text, "attachments": [metadata(item) for item in attachments]}}],
                           [record(identifier, turn, state["phase"], "message_received", "saved")], turn, fingerprint)
 
         saved = await self._change(identifier, change)
+        if steer_turn and saved["state"]["turns"].get(steer_turn, {}).get("status") == "steered":
+            self._schedule_cancellations(identifier, saved["state"], steer_turn)
         return saved["receipts"][turn]
 
     async def schedule_message(self, identifier, turn):

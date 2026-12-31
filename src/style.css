@@ -135,14 +135,19 @@ button { cursor: pointer; }
 .welcome { width: min(768px, calc(100% - 32px)); text-align: center; margin-bottom: 28px; }
 .welcome h1 { margin: 0; font-size: 26px; font-weight: 400; letter-spacing: -.8px; line-height: 1.25; }
 .composer-area { width: min(768px, calc(100% - 32px)); flex: 0 0 auto; padding-bottom: 16px; }
-.message-queue { max-height: 220px; overflow-y: auto; margin-bottom: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 14px; background: var(--composer-surface); }
-.queue-heading, .queue-item { display: flex; align-items: center; gap: 8px; }
-.queue-heading { justify-content: space-between; padding: 2px 6px 8px; font-size: 13px; }
-.queue-error { margin: 0 6px 8px; color: #b42318; font-size: 13px; }
-.queue-item { flex-wrap: wrap; padding: 8px 6px; border-top: 1px solid var(--line); font-size: 13px; }
-.queue-item span:first-child { flex: 1 1 220px; overflow-wrap: anywhere; }
-.queue-item textarea { flex: 1 1 220px; min-height: 56px; }
-.message-queue button { padding: 4px 7px; border: 0; border-radius: 6px; background: var(--hover); color: var(--text); }
+.message-queue { max-height: 240px; overflow-y: auto; margin-bottom: 8px; padding: 0 2px 2px; }
+.queue-heading, .queue-item, .queue-actions { display: flex; align-items: center; gap: 8px; }
+.queue-heading { justify-content: space-between; padding: 2px 8px; color: var(--muted); font-size: 12px; }
+.queue-error { margin: 4px 8px; color: #b42318; font-size: 13px; }
+.queue-item { margin-top: 6px; padding: 9px 10px 9px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--composer-surface); font-size: 13px; }
+.queue-body { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 2px; }
+.queue-body span, .queue-body small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.queue-body small { color: var(--muted); }
+.queue-actions { gap: 2px; flex: 0 0 auto; }
+.queue-item textarea { flex: 1; min-width: 0; min-height: 56px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); }
+.message-queue button { min-width: 28px; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); }
+.message-queue button:hover { background: var(--hover); color: var(--text); }
+.queue-heading button, .queue-actions button[title="Отправить следующим"] { color: var(--text); font-size: 12px; }
 .chat-stage--empty .composer-area { padding-bottom: 0; }
 .chat-stage--empty:has(.composer--expanded) { padding-bottom: 0; }
 .composer {

@@ -27,6 +27,7 @@ class Message(BaseModel):
     expected_version: int = Field(ge=0)
     text: str = Field(default="", max_length=50_000)
     attachment_ids: list[str] = Field(default_factory=list, max_length=MAX_FILES)
+    steer_turn_id: str = ""
 
 
 class Command(BaseModel):
@@ -159,7 +160,7 @@ def writes(app, service, attachments):
                 document = await service.snapshot(identifier)
                 prior = next((item for item in document["state"]["messages"] if item["id"] == payload.event_id and item["role"] == "user"), {})
                 files = attachments.resolve(payload.attachment_ids, prior.get("attachments", []))
-            receipt = await service.receive(identifier, payload.event_id, payload.expected_version, payload.text, files)
+            receipt = await service.receive(identifier, payload.event_id, payload.expected_version, payload.text, files, payload.steer_turn_id)
             await service.schedule_message(identifier, payload.event_id)
             return {"event_id": payload.event_id, **receipt}
         except FileNotFoundError:

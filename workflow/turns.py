@@ -80,11 +80,13 @@ def interrupt(state, turn, timestamp, reason="user"):
     """Изменяет только переданную копию состояния; не выполняет I/O."""
     if not active(state, turn):
         return []
-    finish_turn(state, turn, "interrupted", timestamp, reason)
+    finish_turn(state, turn, "steered" if reason == "steered" else "interrupted", timestamp, reason)
     events = [{"type": "turn_interrupted", "data": {"turn_id": turn}}]
     for message in state["messages"]:
         if message["id"] == turn and message["role"] == "user":
-            message["status"] = "interrupted"
+            message["status"] = "done" if reason == "steered" else "interrupted"
+            if reason == "steered":
+                message["steered"] = True
         if message.get("turn") == turn and message.get("status") == "streaming":
             message["status"] = "interrupted"
             events.append({"type": "assistant_interrupted", "data": {"turn_id": turn, "message_id": message["id"]}})
@@ -102,7 +104,7 @@ def interrupt(state, turn, timestamp, reason="user"):
         state["pending"] = None
         state["question"] = ""
         state["clarification"] = None
-    state["activity"] = "Ответ прерван"
+    state["activity"] = "Учитываю новое сообщение" if reason == "steered" else "Ответ прерван"
     state["progress"].append({"turn": turn, "stage": state["phase"], "text": state["activity"]})
     return events
 

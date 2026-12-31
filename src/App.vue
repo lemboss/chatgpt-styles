@@ -7,6 +7,9 @@ const theme = ref(localStorage.getItem('chat-theme') || 'light')
 const conversations = ref([])
 const pendingRequests = reactive(new Map())
 const queues = reactive(new Map())
+const optimistic = reactive(new Map())
+const steering = reactive(new Map())
+const deferred = new Map()
 const seenResponses = reactive(new Map())
 const current = ref('')
 const attachments = useAttachments(current)
@@ -36,7 +39,10 @@ const sourcesOpen = ref({})
 const sidebarOpen = ref(false)
 const expanded = ref(true)
 const transcript = ref(null)
-const messages = computed(() => state.value?.messages ?? [])
+const messages = computed(() => {
+  const saved = state.value?.messages ?? []
+  return saved.concat([...optimistic.values()].filter(message => message.draftId === current.value && !saved.some(item => item.id === message.id)))
+})
 const progress = computed(() => (state.value?.progress ?? []).filter(item => item.turn))
 const activity = computed(() => {
   if (state.value?.activity) return state.value.activity
@@ -44,22 +50,22 @@ const activity = computed(() => {
 })
 const hasContent = computed(() => messages.value.length > 0 || progress.value.length > 0 || Boolean(Object.keys(state.value?.tables ?? {}).length))
 const selected = computed(() => conversations.value.find(chat => chat.id === current.value))
-const queuedItems = computed(() => (queues.get(current.value)?.items ?? []).filter(item => item.status === 'queued'))
+const queuedItems = computed(() => (queues.get(current.value)?.items ?? []).filter(item => item.status === 'queued' && !optimistic.has(item.id)))
 const queuePaused = computed(() => Boolean(queues.get(current.value)?.paused))
 const queueError = computed(() => queues.get(current.value)?.error || '')
 const choicesLocked = computed(() => locked.value || Boolean(queues.get(current.value)?.items.length))
 const editing = ref('')
 const editText = ref('')
-const openingConversation = computed(() => Boolean(current.value) && !state.value)
+const openingConversation = computed(() => Boolean(current.value) && !state.value && ![...optimistic.values()].some(message => message.draftId === current.value))
 const activeTurn = computed(() => {
   const turns = state.value?.turns
   if (turns) {
+    if (acceptedTurn.value && !turns[acceptedTurn.value]) return acceptedTurn.value
     const active = Object.values(turns).find(turn => turn.status === 'active')
     if (active) return active.id
-    if (acceptedTurn.value && !turns[acceptedTurn.value]) return acceptedTurn.value
     return ''
   }
-  return state.value?.pending?.turn || messages.value.find(message => message.role === 'user' && message.status === 'pending')?.id || acceptedTurn.value
+  return state.value?.pending?.turn || state.value?.messages?.find(message => message.role === 'user' && message.status === 'pending')?.id || acceptedTurn.value
 })
 const stoppingCurrent = computed(() => Boolean(activeTurn.value) && stopping.value === `${current.value}/${activeTurn.value}`)
 const locked = computed(() => openingConversation.value || sending.value || Boolean(waiting.value) || Boolean(waitingVersion.value) || Boolean(activeTurn.value) || Boolean(selected.value?.active_turn_id) || pendingRequests.has(current.value))
@@ -119,7 +125,7 @@ function queueUpdate(id, event) {
     if (recorded) head.status = 'accepted'
     const status = entry.state?.turns?.[head.id]?.status
     const replied = head.receiptVersion && event.version > head.receiptVersion && entry.state?.last_response_id && entry.state.last_response_id !== head.previousResponse && !entry.state?.active_turn_id
-    if ((recorded && ['completed', 'failed', 'interrupted'].includes(status) && !entry.state?.active_turn_id) || replied) {
+    if ((recorded && status === 'steered') || (recorded && ['completed', 'failed', 'interrupted'].includes(status) && !entry.state?.active_turn_id) || replied) {
       entry.items.shift()
       if (status === 'failed' || status === 'interrupted') entry.paused = true
       entry.retries = 0
@@ -127,6 +133,7 @@ function queueUpdate(id, event) {
   }
   persistQueue()
   pump(id)
+  flushDeferred(id)
 }
 
 function background(id) {
@@ -151,7 +158,7 @@ function refreshQueue(id) {
 async function pump(id) {
   const entry = queue(id)
   const head = entry.items[0]
-  if (!head || head.status !== 'queued' || entry.busy || entry.paused || !entry.ready || (sending.value && current.value === id) || entry.state?.active_turn_id || Object.values(entry.state?.turns ?? {}).some(turn => turn.status === 'active')) return
+  if (!head || head.status !== 'queued' || head.id === editing.value || entry.busy || entry.paused || !entry.ready || (sending.value && current.value === id) || entry.state?.active_turn_id || Object.values(entry.state?.turns ?? {}).some(turn => turn.status === 'active')) return
   entry.busy = true
   head.status = 'sending'
   head.previousResponse = entry.state?.last_response_id || ''
@@ -178,6 +185,8 @@ async function pump(id) {
       entry.paused = true
       entry.error = failure.message
       if (current.value === id) error.value = failure.message
+      optimistic.delete(head.id)
+      failDeferred(id)
     }
   } finally {
     entry.busy = false
@@ -204,12 +213,30 @@ function moveQueued(item, offset) {
   persistQueue()
 }
 
+function prioritizeQueued(item) {
+  const entry = queue(current.value)
+  const index = entry.items.indexOf(item)
+  if (index < 0 || item.status !== 'queued') return
+  entry.items.splice(index, 1)
+  entry.items.splice(entry.items[0] && entry.items[0].status !== 'queued' ? 1 : 0, 0, item)
+  item.after = ''
+  persistQueue()
+  if (entry.paused) resumeQueue()
+  else pump(current.value)
+}
+
 function saveEdit(item) {
   const text = editText.value.trim()
   if (!text && !item.attachments.length) return
   if (text !== item.text) { item.text = text; item.id = crypto.randomUUID() }
   editing.value = ''
   persistQueue()
+  pump(current.value)
+}
+
+function cancelEdit() {
+  editing.value = ''
+  pump(current.value)
 }
 
 function resumeQueue() {
@@ -224,6 +251,10 @@ function resumeQueue() {
 
 function actions(message) {
   return progress.value.filter(item => item.turn === message.id)
+}
+
+function steered(message) {
+  return state.value?.turns?.[message.id]?.status === 'steered' || [...optimistic.values()].some(item => item.draftId === current.value && item.steerTurn === message.id)
 }
 
 function cancellationActions(message) {
@@ -334,6 +365,7 @@ function update(event) {
   if (event.version < version.value) return
   version.value = event.version
   state.value = event.data.state
+  for (const [id, message] of optimistic) if (message.draftId === current.value && state.value?.messages?.some(item => item.id === id)) optimistic.delete(id)
   queueUpdate(current.value, event)
   if (waiting.value && messages.value.some(message => message.id === waiting.value && ['done', 'error', 'interrupted'].includes(message.status))) waiting.value = ''
   if (waitingVersion.value && version.value >= waitingVersion.value && !waiting.value) waitingVersion.value = 0
@@ -352,6 +384,7 @@ function update(event) {
 
 function open(id) {
   const previous = current.value
+  if (previous !== id) editing.value = ''
   navigation += 1
   stream?.close()
   current.value = id
@@ -409,6 +442,12 @@ function createDraft() {
     const pending = queue('')
     queues.delete('')
     queues.set(response.id, pending)
+    if (deferred.has('')) {
+      deferred.set(response.id, deferred.get(''))
+      deferred.delete('')
+      attachments.move('', response.id, attachmentFiles.value)
+    }
+    for (const message of optimistic.values()) if (message.draftId === '') message.draftId = response.id
     pending.version = response.version
     pending.ready = true
     pending.state = { turns: {}, active_turn_id: null, messages: [] }
@@ -424,6 +463,8 @@ function createDraft() {
     queue('').paused = true
     queue('').error = failure.message
     error.value = failure.message
+    optimistic.delete(queue('').items[0]?.id)
+    failDeferred('')
     persistQueue()
   }).finally(() => { creating = null })
 }
@@ -432,18 +473,93 @@ function send() {
   const text = draft.value.trim()
   const files = attachmentFiles.value
   const attachmentIds = files.map(file => file.id)
-  if ((!text && !attachmentIds.length) || openingConversation.value || attachmentPending.value) return
+  if ((!text && !attachmentIds.length) || openingConversation.value || attachmentPending.value || steering.has(current.value) || deferred.has(current.value)) return
   const id = current.value
   const entry = queue(id)
-  entry.items.push({ id: crypto.randomUUID(), text, attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })), status: 'queued', after: entry.items.at(-1)?.id || entry.state?.active_turn_id || '' })
+  if (entry.items.length && !entry.paused && !state.value?.active_turn_id) {
+    deferred.set(id, { event: display(id, entry.items[0].id, text, files), text, files })
+    return
+  }
+  if (id && activeTurn.value) {
+    steer(id, activeTurn.value, text, files)
+    return
+  }
+  const event = display(id, '', text, files)
+  entry.items.push({ id: event, text, attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })), status: 'queued', after: entry.items.at(-1)?.id || entry.state?.active_turn_id || '' })
   attachments.consume(id, attachmentIds)
-  draft.value = ''
-  composerExpanded.value = false
-  nextTick(sizeComposer)
   persistQueue()
   error.value = ''
   if (id) pump(id)
   else createDraft()
+}
+
+function display(id, turn, text, files) {
+  const event = crypto.randomUUID()
+  optimistic.set(event, { id: event, draftId: id, steerTurn: turn, role: 'user', text, status: 'pending', attachments: files.map(file => ({ id: file.id, name: file.name, size: file.size, extension: file.extension, truncated: file.truncated })) })
+  draft.value = ''
+  composerExpanded.value = false
+  nextTick(sizeComposer)
+  scroll()
+  error.value = ''
+  return event
+}
+
+function failDeferred(id) {
+  const item = deferred.get(id)
+  if (!item) return
+  deferred.delete(id)
+  optimistic.delete(item.event)
+  if (current.value === id && !draft.value) draft.value = item.text
+}
+
+function flushDeferred(id) {
+  const item = deferred.get(id)
+  const entry = queue(id)
+  if (!item || steering.has(id) || !entry.ready || (entry.items.length && !entry.state?.active_turn_id)) return
+  deferred.delete(id)
+  steer(id, entry.state?.active_turn_id || '', item.text, item.files, item.event)
+}
+
+async function steer(id, turn, text, files, event = display(id, turn, text, files)) {
+  const ids = files.map(file => file.id)
+  steering.set(id, event)
+  beginRequest(id)
+  try {
+    const body = { event_id: event, expected_version: queue(id).version, text, steer_turn_id: turn }
+    if (ids.length) body.attachment_ids = ids
+    let receipt
+    try { receipt = await request(`/api/drafts/${id}/messages`, body, false) }
+    catch (failure) {
+      if (failure.status && failure.status !== 409) throw failure
+      const response = await fetch(`/api/drafts/${id}`)
+      if (!response.ok) throw failure
+      const latest = await response.json()
+      if (current.value === id) update({ type: 'snapshot', version: latest.version, data: { state: latest.state } })
+      if (latest.state.messages.some(message => message.id === event && message.role === 'user')) receipt = { version: latest.version }
+      else {
+        body.expected_version = latest.version
+        body.steer_turn_id = latest.state.active_turn_id || ''
+        receipt = await request(`/api/drafts/${id}/messages`, body, false)
+      }
+    }
+    attachments.consume(id, ids)
+    acceptRequest(id, receipt)
+    if (current.value === id) {
+      waiting.value = event
+      waitingVersion.value = receipt.version
+      if (!state.value?.turns?.[event]) acceptedTurn.value = event
+    }
+  } catch (failure) {
+    optimistic.delete(event)
+    pendingRequests.delete(id)
+    if (current.value === id) {
+      if (!draft.value) draft.value = text
+      error.value = failure.message
+    }
+  } finally {
+    steering.delete(id)
+    flushDeferred(id)
+  }
 }
 
 async function retry(message) {
@@ -640,8 +756,8 @@ onBeforeUnmount(() => {
                     <span>Ответ прерван</span>
                     <span v-for="item in cancellationActions(message)" :key="item.id" data-testid="cancel-outcome">{{ cancellationLabel(item) }}</span>
                   </div>
-                  <p v-if="message.role === 'assistant' && message.status === 'interrupted'" class="cancellation-status">Ответ прерван</p>
-                  <section v-if="message.role === 'user' && actions(message).length" class="progress-section" :aria-label="action(message)">
+                  <p v-if="message.role === 'assistant' && message.status === 'interrupted' && state?.turns?.[message.turn]?.status !== 'steered'" class="cancellation-status">Ответ прерван</p>
+                  <section v-if="message.role === 'user' && !steered(message) && actions(message).length" class="progress-section" :aria-label="action(message)">
                     <button type="button" class="disclosure-toggle progress-toggle" data-testid="progress-toggle" :aria-expanded="Boolean(progressOpen[message.id])" :aria-controls="`progress-${message.id}`" @click="progressOpen[message.id] = !progressOpen[message.id]"><span>{{ action(message) }}</span><span class="disclosure-chevron" aria-hidden="true"></span></button>
                     <ol :id="`progress-${message.id}`" class="progress-steps" data-testid="progress-body" :hidden="!progressOpen[message.id]"><li v-for="(item, index) in actions(message)" :key="index">{{ item.text }}</li></ol>
                   </section>
@@ -670,11 +786,20 @@ onBeforeUnmount(() => {
               <p v-if="error" class="error-message" role="alert">{{ error }}</p>
               <p v-if="stoppingCurrent" class="cancellation-status" role="status">Останавливаем…</p>
               <section v-if="queuedItems.length" class="message-queue" aria-label="Очередь сообщений" data-testid="message-queue">
-                <div class="queue-heading"><strong>В очереди: {{ queuedItems.length }}</strong><button v-if="queuePaused" type="button" @click="resumeQueue">Продолжить очередь</button></div>
+                <div class="queue-heading"><strong>В очереди · {{ queuedItems.length }}</strong><button v-if="queuePaused" type="button" @click="resumeQueue">Продолжить очередь</button></div>
                 <p v-if="queueError" class="queue-error" role="alert">{{ queueError }}</p>
                 <div v-for="(item, index) in queuedItems" :key="item.id" class="queue-item" data-testid="queued-message">
-                  <template v-if="editing === item.id"><textarea v-model="editText" aria-label="Изменить сообщение"></textarea><button type="button" @click="saveEdit(item)">Сохранить</button><button type="button" @click="editing = ''">Отмена</button></template>
-                  <template v-else><span>{{ item.text || 'Сообщение с файлами' }}</span><span v-if="item.attachments.length">{{ item.attachments.map(file => file.name).join(', ') }}</span><button type="button" :aria-label="`Изменить сообщение ${index + 1}`" @click="editing = item.id; editText = item.text">Изменить</button><button type="button" :aria-label="`Раньше сообщение ${index + 1}`" :disabled="index === 0" @click="moveQueued(item, -1)">↑</button><button type="button" :aria-label="`Позже сообщение ${index + 1}`" :disabled="index === queuedItems.length - 1" @click="moveQueued(item, 1)">↓</button><button type="button" :aria-label="`Удалить сообщение ${index + 1}`" @click="removeQueued(item)">Удалить</button></template>
+                  <template v-if="editing === item.id"><textarea v-model="editText" aria-label="Изменить сообщение"></textarea><button type="button" @click="saveEdit(item)">Сохранить</button><button type="button" @click="cancelEdit">Отмена</button></template>
+                  <template v-else>
+                    <div class="queue-body"><span>{{ item.text || 'Сообщение с файлами' }}</span><small v-if="item.attachments.length">{{ item.attachments.map(file => file.name).join(', ') }}</small></div>
+                    <div class="queue-actions">
+                      <button type="button" :aria-label="`Изменить сообщение ${index + 1}`" title="Изменить" @click="editing = item.id; editText = item.text">✎</button>
+                      <button v-if="index > 0" type="button" :aria-label="`Отправить следующим сообщение ${index + 1}`" title="Отправить следующим" @click="prioritizeQueued(item)">Следующим</button>
+                      <button v-if="index > 0" type="button" :aria-label="`Раньше сообщение ${index + 1}`" title="Раньше" @click="moveQueued(item, -1)">↑</button>
+                      <button v-if="index < queuedItems.length - 1" type="button" :aria-label="`Позже сообщение ${index + 1}`" title="Позже" @click="moveQueued(item, 1)">↓</button>
+                      <button type="button" :aria-label="`Удалить сообщение ${index + 1}`" title="Удалить" @click="removeQueued(item)">×</button>
+                    </div>
+                  </template>
                 </div>
               </section>
               <form class="composer" :class="{ 'composer--expanded': composerExpanded }" @submit.prevent="send">
@@ -685,8 +810,8 @@ onBeforeUnmount(() => {
                   <textarea ref="composerField" v-model="draft" aria-label="Сообщение" placeholder="Опишите задачу или ответьте на вопрос" rows="1" @input="sizeComposer" @keydown.enter.exact.prevent="send"></textarea>
                   <div class="composer-actions">
                     <button v-if="composerOverflow || composerExpanded" class="composer-expand" type="button" :aria-label="composerExpanded ? 'Свернуть поле ввода' : 'Развернуть поле ввода'" :aria-expanded="composerExpanded" @click="toggleComposer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path v-if="composerExpanded" d="M4 10h6V4M20 14h-6v6M10 10 4 4M14 14l6 6"/><path v-else d="M10 4H4v6M14 20h6v-6M4 10l6-6M20 14l-6 6"/></svg></button>
-                    <button v-if="activeTurn" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
-                    <button class="send-button" type="submit" data-testid="send" :aria-label="activeTurn || queuedItems.length ? 'Добавить в очередь' : 'Отправить сообщение'" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || openingConversation">↑</button>
+                    <button v-if="activeTurn && !draft.trim() && !attachmentFiles.length" class="send-button stop-button" type="button" data-testid="stop" :aria-label="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :title="stoppingCurrent ? 'Останавливаем…' : 'Остановить'" :disabled="stoppingCurrent" @click="stop"><span aria-hidden="true" class="stop-symbol"></span></button>
+                    <button v-if="!activeTurn || draft.trim() || attachmentFiles.length" class="send-button" type="submit" data-testid="send" aria-label="Отправить сообщение" :disabled="(!draft.trim() && !attachmentFiles.length) || attachmentPending || openingConversation || steering.has(current) || deferred.has(current)">↑</button>
                   </div>
                 </div>
               </form>

@@ -43,6 +43,28 @@ class OpenAIDialogTest(unittest.IsolatedAsyncioTestCase):
         await OpenAIDialog("demo-model", Client(responses)).interpret("Новая витрина", state)
         self.assertNotIn("Секрет прошлой переписки", str(responses.input))
 
+    def test_followup_includes_steered_message_in_current_input(self):
+        state = empty("draft-7")
+        state["messages"].append({"role": "user", "text": "Сначала посчитай платежи", "steered": True})
+        state["messages"].append({"role": "user", "text": "И сгруппируй по дням", "status": "pending"})
+        self.assertIn("Сначала посчитай платежи", prompt("И сгруппируй по дням", state)[1])
+
+    def test_followup_keeps_steered_message_across_intermediate_status(self):
+        state = empty("draft-7")
+        state["messages"].append({"role": "user", "text": "Сначала посчитай платежи", "steered": True})
+        state["messages"].append({"role": "assistant", "text": "Проверяю источники", "technical": True})
+        state["messages"].append({"role": "user", "text": "И сгруппируй по дням", "status": "pending"})
+        self.assertIn("Сначала посчитай платежи", prompt("И сгруппируй по дням", state)[1])
+
+    async def test_structured_followup_still_includes_previous_message(self):
+        responses = Responses()
+        state = empty("draft-7")
+        state["messages"].append({"role": "user", "text": "Сначала посчитай платежи", "steered": True})
+        state["messages"].append({"role": "user", "text": "Таблица заказов", "status": "pending"})
+        text = '{"tables":[{"schema":"sales","table":"orders","columns":[{"name":"id","data_type":"BIGINT","is_pk":true,"is_partition":false}]}],"relations":[]}'
+        await OpenAIDialog("demo-model", Client(responses)).interpret(text, state)
+        self.assertIn("Сначала посчитай платежи", str(responses.input))
+
     def test_structured_table_keeps_literal_name_and_marks_no_partition(self):
         proposal = structured('{"tables":[{"schema":"default","table":"Транзакции № 7","columns":[{"name":"code","data_type":"BIGINT","is_pk":false,"is_partition":false}]}],"relations":[]}')
         self.assertEqual([(fact["kind"], fact["table"], fact["value"]) for fact in proposal["facts"] if fact["kind"] in ("table", "partition")], [("table", "Транзакции № 7", ""), ("partition", "Транзакции № 7", "нет")])

@@ -83,20 +83,267 @@ describe('Поле длинного сообщения', () => {
   })
 })
 
-describe('Очередь сообщений', () => {
-  it('держит новое сообщение локально, пока предыдущий ход активен', async () => {
+describe('Продолжение ответа и сохранённая очередь', () => {
+  it('показывает продолжение в переписке сразу после отправки во время ответа', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое', status: 'pending' }], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    const visible = view.findAll('[data-testid="user-message"]').map(message => message.text())
+    view.unmount()
+    expect(visible).toEqual(['Первое', 'Второе'])
+  })
+
+  it('передаёт активный ход при отправке продолжения', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое', status: 'pending' }], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const calls = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => JSON.parse(options.body))
+    view.unmount()
+    expect(calls.map(body => body.steer_turn_id)).toEqual(['old'])
+  })
+
+  it('заменяет кнопку остановки кнопкой отправки при заполненном поле', async () => {
     const view = mount(App)
     await flushPromises()
     streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    await view.get('textarea').setValue('Следующее')
-    await view.get('form').trigger('submit')
-    await flushPromises()
-    const count = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).length
+    await view.get('textarea').setValue('Продолжение')
+    const visible = [view.find('[data-testid="stop"]').exists(), view.find('[data-testid="send"]').exists()]
     view.unmount()
-    expect(count).toBe(0)
+    expect(visible).toEqual([false, true])
   })
 
-  it('отправляет второе сообщение только после завершения первого хода', async () => {
+  it('не дублирует продолжение после подтверждения сервером', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const id = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body).event_id
+    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }, { id, role: 'user', text: 'Второе' }], turns: { old: { id: 'old', status: 'steered' }, [id]: { id, status: 'active' } }, active_turn_id: id, progress: [] } } })
+    await flushPromises()
+    const count = view.findAll('[data-testid="user-message"]').length
+    view.unmount()
+    expect(count).toBe(2)
+  })
+
+  it('скрывает ход работы заменённого сообщения', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 3, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }, { id: 'new', role: 'user', text: 'Второе' }], turns: { old: { id: 'old', status: 'steered' }, new: { id: 'new', status: 'active' } }, active_turn_id: 'new', progress: [{ turn: 'old', text: 'Старый ход' }, { turn: 'new', text: 'Новый ход' }] } } })
+    await flushPromises()
+    const visible = view.findAll('[data-testid="progress-toggle"]').map(item => item.text())
+    view.unmount()
+    expect(visible).toEqual(['Новый ход'])
+  })
+
+  it('сразу скрывает прежний ход работы после отправки продолжения', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [{ turn: 'old', text: 'Старый ход' }] } } })
+    fetch.mockImplementationOnce(() => new Promise(() => {}))
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    const visible = view.find('[data-testid="progress-toggle"]').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('не называет заменённый ответ прерванным', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 3, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }, { id: 'partial', role: 'assistant', text: 'Начало ответа', turn: 'old', status: 'interrupted' }, { id: 'new', role: 'user', text: 'Второе' }], turns: { old: { id: 'old', status: 'steered' }, new: { id: 'new', status: 'active' } }, active_turn_id: 'new', progress: [] } } })
+    await flushPromises()
+    const visible = view.find('.cancellation-status').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('показывает два сообщения до квитанции первого запроса', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: {}, active_turn_id: null, progress: [] } } })
+    fetch.mockImplementationOnce(() => new Promise(() => {}))
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    const visible = view.findAll('[data-testid="user-message"]').map(message => message.text())
+    view.unmount()
+    expect(visible).toEqual(['Первое', 'Второе'])
+  })
+
+  it('направляет быстрое продолжение в первый активный ход', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: {}, active_turn_id: null, progress: [] } } })
+    let finish
+    fetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    const first = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body).event_id
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    finish({ ok: true, json: async () => ({ version: 3 }) })
+    await flushPromises()
+    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [{ id: first, role: 'user', text: 'Первое', status: 'pending' }], turns: { [first]: { id: first, status: 'active' } }, active_turn_id: first, progress: [] } } })
+    await flushPromises()
+    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => JSON.parse(options.body))
+    view.unmount()
+    expect(sent[1].steer_turn_id).toBe(first)
+  })
+
+  it('убирает прежний ход из транспортной очереди после продолжения', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: {}, active_turn_id: null, progress: [] } } })
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const first = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body).event_id
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [{ id: first, role: 'user', text: 'Первое' }], turns: { [first]: { id: first, status: 'active' } }, active_turn_id: first, progress: [] } } })
+    await flushPromises()
+    const second = JSON.parse(fetch.mock.calls.filter(([url]) => url.endsWith('/messages'))[1][1].body).event_id
+    streams[0].emit({ type: 'state', version: 4, data: { state: { phase: 'sources', messages: [{ id: first, role: 'user', text: 'Первое' }, { id: second, role: 'user', text: 'Второе' }], turns: { [first]: { id: first, status: 'steered' }, [second]: { id: second, status: 'active' } }, active_turn_id: second, progress: [] } } })
+    await flushPromises()
+    const saved = JSON.parse(sessionStorage.getItem('mart-message-queues'))
+    view.unmount()
+    expect(saved['draft-7']).toBeUndefined()
+  })
+
+  it('показывает два сообщения нового диалога до создания черновика', async () => {
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [] }))
+    fetch.mockImplementationOnce(() => new Promise(() => {}))
+    const view = mount(App)
+    await flushPromises()
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    const visible = view.findAll('[data-testid="user-message"]').map(message => message.text())
+    view.unmount()
+    expect(visible).toEqual(['Первое', 'Второе'])
+  })
+
+  it('не показывает карточку очереди для нового сообщения', async () => {
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [] }))
+    fetch.mockImplementationOnce(() => new Promise(() => {}))
+    const view = mount(App)
+    await flushPromises()
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    const visible = view.find('[data-testid="message-queue"]').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+
+  it('сохраняет сообщения на экране при создании серверного черновика', async () => {
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [] }))
+    let finish
+    fetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const view = mount(App)
+    await flushPromises()
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    finish({ ok: true, json: async () => ({ id: 'draft-new', version: 0 }) })
+    await flushPromises()
+    const visible = view.findAll('[data-testid="user-message"]').map(message => message.text())
+    view.unmount()
+    expect(visible).toEqual(['Первое', 'Второе'])
+  })
+
+  it('отправляет продолжение нового диалога после принятия первого сообщения', async () => {
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => [] }))
+    let finish
+    fetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const view = mount(App)
+    await flushPromises()
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    finish({ ok: true, json: async () => ({ id: 'draft-new', version: 0 }) })
+    await flushPromises()
+    const first = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/draft-new/messages'))[1].body).event_id
+    streams.find(stream => stream.url === '/api/drafts/draft-new/events').emit({ type: 'snapshot', version: 1, data: { state: { phase: 'sources', messages: [{ id: first, role: 'user', text: 'Первое' }], turns: { [first]: { id: first, status: 'active' } }, active_turn_id: first, progress: [] } } })
+    await flushPromises()
+    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/draft-new/messages')).map(([, options]) => JSON.parse(options.body))
+    view.unmount()
+    expect(sent[1].steer_turn_id).toBe(first)
+  })
+
+  it('показывает восстановление после ошибки первого сообщения', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: {}, active_turn_id: null, progress: [] } } })
+    fetch.mockRejectedValueOnce(new Error('Нет соединения'))
+    await view.get('textarea').setValue('Первое')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const visible = view.find('.queue-heading button').exists()
+    view.unmount()
+    expect(visible).toBe(true)
+  })
+
+  it('после конфликта отправляет продолжение с новой версией', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    fetch.mockImplementationOnce(async () => ({ ok: false, status: 409, json: async () => ({}) }))
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ version: 3, state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } }) }))
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ version: 4 }) }))
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => JSON.parse(options.body))
+    view.unmount()
+    expect(sent.map(body => body.expected_version)).toEqual([2, 3])
+  })
+
+  it('не повторяет продолжение после потерянной квитанции', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    let id
+    fetch.mockImplementationOnce(async (url, options) => { id = JSON.parse(options.body).event_id; throw new Error('Соединение прервано') })
+    fetch.mockImplementationOnce(async () => ({ ok: true, json: async () => ({ version: 3, state: { phase: 'sources', messages: [{ id: 'old', role: 'user', text: 'Первое' }, { id, role: 'user', text: 'Второе' }], turns: { old: { id: 'old', status: 'steered' }, [id]: { id, status: 'active' } }, active_turn_id: id, progress: [] } }) }))
+    await view.get('textarea').setValue('Второе')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    const count = [fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).length, fetch.mock.calls.some(([url]) => url === '/api/drafts/draft-7')]
+    view.unmount()
+    expect(count).toEqual([1, true])
+  })
+
+  it('показывает остановку без неактивной кнопки отправки при пустом поле', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    await flushPromises()
+    const visible = view.find('[data-testid="send"]').exists()
+    view.unmount()
+    expect(visible).toBe(false)
+  })
+  it('показывает отправку следующего сообщения во время активного хода', async () => {
+    const view = mount(App)
+    await flushPromises()
+    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
+    await view.get('textarea').setValue('Следующий вопрос')
+    const available = view.find('[data-testid="send"]').exists()
+    view.unmount()
+    expect(available).toBe(true)
+  })
+
+  it('отправляет второе сообщение до завершения первого хода', async () => {
     const view = mount(App)
     await flushPromises()
     streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: {}, active_turn_id: null, progress: [] } } })
@@ -108,27 +355,9 @@ describe('Очередь сообщений', () => {
     await view.get('textarea').setValue('Второе')
     await view.get('form').trigger('submit')
     await flushPromises()
-    streams[0].emit({ type: 'state', version: 4, data: { state: { phase: 'sources', messages: [{ id: first, role: 'user', text: 'Первое', status: 'done' }], turns: { [first]: { id: first, status: 'completed' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
     const requests = fetch.mock.calls.filter(([url]) => url.endsWith('/messages'))
     view.unmount()
     expect(requests.map(([, options]) => JSON.parse(options.body).text)).toEqual(['Первое', 'Второе'])
-  })
-
-  it('отправляет ожидающие сообщения по порядку с новой версией', async () => {
-    const view = mount(App)
-    await flushPromises()
-    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    for (const text of ['Второе', 'Третье']) { await view.get('textarea').setValue(text); await view.get('form').trigger('submit') }
-    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'completed' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    const second = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body).event_id
-    streams[0].emit({ type: 'state', version: 4, data: { state: { phase: 'sources', messages: [{ id: second, role: 'user', text: 'Второе' }], turns: { [second]: { id: second, status: 'active' } }, active_turn_id: second, progress: [] } } })
-    streams[0].emit({ type: 'state', version: 5, data: { state: { phase: 'sources', messages: [{ id: second, role: 'user', text: 'Второе' }], turns: { [second]: { id: second, status: 'completed' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => { const body = JSON.parse(options.body); return [body.text, body.expected_version] })
-    view.unmount()
-    expect(sent).toEqual([['Второе', 3], ['Третье', 5]])
   })
 
   it('восстанавливает ожидающее сообщение после перезагрузки', async () => {
@@ -140,34 +369,6 @@ describe('Очередь сообщений', () => {
     const body = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body)
     view.unmount()
     expect([body.event_id, body.expected_version]).toEqual(['saved-id', 7])
-  })
-
-  it('продолжает очередь после переключения на другой диалог', async () => {
-    fetch.mockImplementation(async url => ({ ok: true, json: async () => url === '/api/drafts' ? [{ id: 'draft-7', title: 'Первый', version: 2 }, { id: 'draft-8', title: 'Второй', version: 1 }] : { version: 4 } }))
-    const view = mount(App)
-    await flushPromises()
-    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    await view.get('textarea').setValue('После ответа')
-    await view.get('form').trigger('submit')
-    await view.findAll('[data-testid="conversation-item"]')[1].trigger('click')
-    streams.find(stream => stream.url === '/api/drafts/draft-7/events' && stream !== streams[0]).emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'completed' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => JSON.parse(options.body).text)
-    view.unmount()
-    expect(sent).toEqual(['После ответа'])
-  })
-
-  it('приостанавливает очередь после прерывания хода', async () => {
-    const view = mount(App)
-    await flushPromises()
-    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    await view.get('textarea').setValue('После остановки')
-    await view.get('form').trigger('submit')
-    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'interrupted' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).length
-    view.unmount()
-    expect(sent).toBe(0)
   })
 
   it('повторяет создание черновика для сохранённого первого сообщения', async () => {
@@ -212,52 +413,6 @@ describe('Очередь сообщений', () => {
     const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).length
     view.unmount()
     expect(sent).toBe(0)
-  })
-
-  it('учитывает изменённый пользователем порядок', async () => {
-    const view = mount(App)
-    await flushPromises()
-    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    for (const text of ['Второе', 'Третье']) { await view.get('textarea').setValue(text); await view.get('form').trigger('submit') }
-    await view.get('[aria-label="Позже сообщение 1"]').trigger('click')
-    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'completed' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    const sent = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body).text
-    view.unmount()
-    expect(sent).toBe('Третье')
-  })
-
-  it('назначает новый идентификатор после правки ожидающего сообщения', async () => {
-    const view = mount(App)
-    await flushPromises()
-    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    await view.get('textarea').setValue('До правки')
-    await view.get('form').trigger('submit')
-    const before = JSON.parse(sessionStorage.getItem('mart-message-queues'))['draft-7'].items[0].id
-    await view.get('[aria-label="Изменить сообщение 1"]').trigger('click')
-    await view.get('[aria-label="Изменить сообщение"]').setValue('После правки')
-    await view.get('.queue-item button').trigger('click')
-    const after = JSON.parse(sessionStorage.getItem('mart-message-queues'))['draft-7'].items[0].id
-    view.unmount()
-    expect(after === before).toBe(false)
-  })
-
-  it('после ручного возобновления отправляет всю оставшуюся очередь', async () => {
-    const view = mount(App)
-    await flushPromises()
-    streams[0].emit({ type: 'snapshot', version: 2, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'active' } }, active_turn_id: 'old', progress: [] } } })
-    for (const text of ['Второе', 'Третье']) { await view.get('textarea').setValue(text); await view.get('form').trigger('submit') }
-    streams[0].emit({ type: 'state', version: 3, data: { state: { phase: 'sources', messages: [], turns: { old: { id: 'old', status: 'interrupted' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    await view.get('.queue-heading button').trigger('click')
-    await flushPromises()
-    const second = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/messages'))[1].body).event_id
-    streams[0].emit({ type: 'state', version: 4, data: { state: { phase: 'sources', messages: [{ id: second, role: 'user', text: 'Второе' }], turns: { old: { id: 'old', status: 'interrupted' }, [second]: { id: second, status: 'active' } }, active_turn_id: second, progress: [] } } })
-    streams[0].emit({ type: 'state', version: 5, data: { state: { phase: 'sources', messages: [{ id: second, role: 'user', text: 'Второе' }], turns: { old: { id: 'old', status: 'interrupted' }, [second]: { id: second, status: 'completed' } }, active_turn_id: null, progress: [] } } })
-    await flushPromises()
-    const sent = fetch.mock.calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => JSON.parse(options.body).text)
-    view.unmount()
-    expect(sent).toEqual(['Второе', 'Третье'])
   })
 
   it('не дублирует принятое сообщение после потери квитанции', async () => {
@@ -563,13 +718,13 @@ describe('Прерывание хода', () => {
     await flushPromises()
     publish(running)
     await flushPromises()
-    await view.get('textarea').setValue('Следующий вопрос')
     await view.get('[data-testid="stop"]').trigger('click')
     await flushPromises()
     const [url, options] = fetch.mock.calls.at(-1)
     expect(url).toBe('/api/drafts/draft-7/turns/turn-8/cancel')
     expect(JSON.parse(options.body)).toEqual({ event_id: expect.any(String) })
     expect(view.get('[data-testid="stop"]').attributes('disabled')).toBeDefined()
+    await view.get('textarea').setValue('Следующий вопрос')
     // HTTP-квитанция не означает завершение отмены.
     expect(view.find('[data-testid="send"]').exists()).toBe(true)
     publish(interrupted(), 3, 'state')
@@ -944,9 +1099,9 @@ describe('Файлы в сообщении', () => {
     const [url, options] = fetch.mock.calls.at(-1)
     expect(url).toBe('/api/drafts/draft-new/messages')
     expect(JSON.parse(options.body)).toMatchObject({ text: '', attachment_ids: ['file-id'] })
-    expect(view.find('[data-testid="attachment-card"]').exists()).toBe(false)
+    expect(view.find('.attachment-list--composer [data-testid="attachment-card"]').exists()).toBe(false)
     const connection = streams.find(stream => stream.url === '/api/drafts/draft-new/events')
-    connection.emit({ type: 'snapshot', version: 1, data: { state: { phase: 'sources', messages: [{ id: 'turn1', role: 'user', text: '', status: 'pending', attachments: [{ id: 'file-id', name: 'schema.txt', size: 6, extension: '.txt', truncated: false }] }], progress: [] } } })
+    connection.emit({ type: 'snapshot', version: 1, data: { state: { phase: 'sources', messages: [{ id: JSON.parse(options.body).event_id, role: 'user', text: '', status: 'pending', attachments: [{ id: 'file-id', name: 'schema.txt', size: 6, extension: '.txt', truncated: false }] }], progress: [] } } })
     await flushPromises()
     expect(view.get('[data-testid="user-message"]').get('[data-testid="attachment-card"]').text()).toContain('schema.txt')
     view.unmount()

@@ -183,6 +183,36 @@ class CancellationTest(unittest.IsolatedAsyncioTestCase):
         saved = await wait_state(service, identifier, lambda state: state["turns"]["new"]["status"] == "completed")
         self.assertEqual(saved["state"]["task"], "Второе")
 
+    async def test_followup_steers_active_turn_without_waiting_for_completion(self):
+        dialog = BlockingDialog()
+        service, identifier = await self.make_service(dialog)
+        await service.receive(identifier, "old", 0, "Первое")
+        await service.schedule_message(identifier, "old")
+        await asyncio.wait_for(dialog.started.wait(), 2)
+        saved = await service.snapshot(identifier)
+        await service.receive(identifier, "new", saved["version"], "Второе", steer_turn="old")
+        state = (await service.snapshot(identifier))["state"]
+        self.assertEqual([state["turns"]["old"]["status"], state["turns"]["new"]["status"]], ["steered", "active"])
+
+    async def test_followup_rejects_stale_active_turn(self):
+        service, identifier = await self.make_service()
+        await service.receive(identifier, "old", 0, "Первое")
+        saved = await service.snapshot(identifier)
+        with self.assertRaises(Conflict):
+            await service.receive(identifier, "new", saved["version"], "Второе", steer_turn="different")
+
+    async def test_followup_stops_previous_model_task(self):
+        dialog = BlockingDialog()
+        service, identifier = await self.make_service(dialog)
+        await service.receive(identifier, "old", 0, "Первое")
+        await service.schedule_message(identifier, "old")
+        await asyncio.wait_for(dialog.started.wait(), 2)
+        saved = await service.snapshot(identifier)
+        await service.receive(identifier, "new", saved["version"], "Второе", steer_turn="old")
+        await asyncio.wait_for(dialog.stopped.wait(), 2)
+        saved = await wait_state(service, identifier, lambda state: operation(state, "old", "model")["status"] == "cancelled")
+        self.assertEqual(saved["state"]["turns"]["new"]["status"], "active")
+
     async def test_late_model_result_cannot_overwrite_new_turn(self):
         dialog = LateDialog()
         service, identifier = await self.make_service(dialog)
@@ -325,6 +355,17 @@ class CancellationTest(unittest.IsolatedAsyncioTestCase):
             payload = json.loads((await asyncio.wait_for(anext(stream), 1)).split("data: ", 1)[1])
             self.assertEqual(payload["type"], "turn_interrupted")
             await stream.aclose()
+
+    async def test_http_followup_steers_active_turn(self):
+        dialog = BlockingDialog()
+        service, identifier = await self.make_service(dialog)
+        app = create_app(service)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await client.post(f"/api/drafts/{identifier}/messages", json={"event_id": "old", "expected_version": 0, "text": "Первое"})
+            await asyncio.wait_for(dialog.started.wait(), 2)
+            saved = await service.snapshot(identifier)
+            response = await client.post(f"/api/drafts/{identifier}/messages", json={"event_id": "new", "expected_version": saved["version"], "text": "Второе", "steer_turn_id": "old"})
+            self.assertEqual(response.status_code, 200)
 
     async def test_recover_remote_cancel_with_persisted_external_identifier(self):
         from workflow.demo_rules import decide
